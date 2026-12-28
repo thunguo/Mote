@@ -11,6 +11,8 @@ import VirtualDisplay
 public struct HostTelemetrySnapshot: Sendable {
     public var connectedDevice: String?
     public var connectedPeerID: String?
+    public var sessionID: UInt64
+    public var curtainFailed: Bool
     public var activeWindowTitle: String?
     public var activeLayoutMode: String
     public var network: HostNetwork
@@ -22,6 +24,8 @@ public struct HostTelemetrySnapshot: Sendable {
     public init(
         connectedDevice: String? = nil,
         connectedPeerID: String? = nil,
+        sessionID: UInt64 = 0,
+        curtainFailed: Bool = false,
         activeWindowTitle: String? = nil,
         activeLayoutMode: String = "Carved Pane",
         network: HostNetwork = .init(),
@@ -32,6 +36,8 @@ public struct HostTelemetrySnapshot: Sendable {
     ) {
         self.connectedDevice = connectedDevice
         self.connectedPeerID = connectedPeerID
+        self.sessionID = sessionID
+        self.curtainFailed = curtainFailed
         self.activeWindowTitle = activeWindowTitle
         self.activeLayoutMode = activeLayoutMode
         self.network = network
@@ -119,6 +125,7 @@ public final class HostSessionCoordinator: HostEventCallback, @unchecked Sendabl
         case input(FfiSemanticEvent)
         case window(FfiControlEvent, UInt64)
         case captureRate
+        case sourceStalled(UInt64, UInt64)
         case captureLost(UInt64, WindowRefusal)
         case popupCrop(CGWindowID, UInt64, CGRect?, String?)
         case connected(replacing: Bool)
@@ -137,11 +144,12 @@ public final class HostSessionCoordinator: HostEventCallback, @unchecked Sendabl
     // Protected by the session lock. No window identity or pixels leave this accounting.
     private var capturedFrames: UInt64 = 0
     private var encodedFrames: UInt64 = 0
+    private var sourceProgress = SourceProgress()
     private var latestEncodedCaptureUs: UInt64 = 0
     private var lastTapTimestamp: TimeInterval = 0
     private var lastTapPoint: CGPoint = .zero
-    private var curtainEnabled = false
-    private var curtainIDs: Set<CGWindowID> = []
+    private let curtainOwner = UUID()
+    private var curtain = HostCurtainState()
     private var audioEnabled = false
     private var connectedDevice: String?
     private var connectedPeerID: String?
@@ -150,7 +158,7 @@ public final class HostSessionCoordinator: HostEventCallback, @unchecked Sendabl
     private var layoutRecheckTask: Task<Void, Never>?
     private var isRecheckingLayout: Bool = false
     private var pendingLayoutCandidateSig: String?
-    private var lastClipboardChangeCount: Int = NSPasteboard.general.changeCount
+    private var clipboard = ClipboardSubscription()
     private var lastInjectedClipboardHash: UInt64 = 0
     private var lastEditableFocus: Bool = false
     private var lastPopupSignature: String?
@@ -188,6 +196,17 @@ public final class HostSessionCoordinator: HostEventCallback, @unchecked Sendabl
                     self.startBackgroundWatchers()
                     Task { [weak self] in await self?.pushStageSnapshot() }
                 case .disconnected: break
+                case let .sourceStalled(stream, count):
+                    guard self.verifiedGeometry(stream),
+                          let target = self.withLock({ self.canvasTarget }),
+                          SemanticInspector.frontWindowMatches(pid: target.pid, id: target.window),
+                          self.withLock({
+                              guard self.canCheckSource(stream), self.encodedFrames == count else { return false }
+                              self.sourceProgress.restarting(at: ProcessInfo.processInfo.systemUptime)
+                              return true
+                          }) else { continue }
+                    Self.switchLog.notice("Window changed without video progress. Restarting verified capture.")
+                    await self.startCarvedPaneCapture(paneIndex: WindowView.entire)
                 case let .captureLost(stream, reason):
                     guard let window = self.withLock({ () -> CGWindowID? in
                         guard self.interaction.stream == stream, self.admission.refusal == reason else { return nil }
@@ -286,30 +305,75 @@ public final class HostSessionCoordinator: HostEventCallback, @unchecked Sendabl
         return (try? host.listTrustedPeers()) ?? []
     }
 
-    @discardableResult
-    public func revokePeer(endpointID: String) -> Bool {
-        guard let host = withLock({ self.ffiHost }) else { return false }
-        return (try? host.revokePeer(peerId: endpointID)) ?? false
+    public enum DeviceResult {
+        case stale, failed, revoked
+        case restarting(Task<Void, Never>)
+    }
+
+    /// Revocation ends only the matching connection in the transport.
+    /// A temporary disconnect retains trust and is scoped to this session.
+    public func performDeviceAction(_ action: HostDeviceAction, peer: FfiTrustedPeer) -> DeviceResult {
+        guard peer.endpointId == action.peerID, listTrustedPeers().contains(peer),
+              let host = withLock({
+                  !self.pathUpdates.stopped && action.matches(connectedPeer: self.connectedPeerID,
+                                                              session: self.mediaSessionID) ? self.ffiHost : nil
+              }) else { return .stale }
+        if action.revoke {
+            return (try? host.revokePeer(peerId: action.peerID)) == true ? .revoked : .failed
+        }
+        guard let stopped = stopHost(peerID: action.peerID, session: action.sessionID) else { return .stale }
+        return .restarting(stopped)
     }
 
     public func setCurtainEnabled(_ enabled: Bool) {
-        withLock { self.curtainEnabled = enabled }
-        Task { @MainActor in
-            SharedCurtain.controller.setEnabled(enabled, excludingDisplayID: nil)
-            let shields = SharedCurtain.controller.shieldIDs
-            self.withLock { self.curtainIDs = shields }
+        guard let (generation, ticket) = withLock({ () -> (UInt64, UInt64)? in
+            guard self.connectedPeerID != nil, !self.pathUpdates.stopped else { return nil }
+            return (self.inputGeneration, self.curtain.request())
+        }) else { return }
+        Task { @MainActor [self] in
+            guard self.withLock({ self.curtain.revision == ticket }) else { return }
+            PrivacyCurtainController.shared.setEnabled(enabled, owner: self.curtainOwner) { [weak self] result, ids in
+                guard let self, let revision = self.withLock({ () -> UInt64? in
+                    guard self.inputGeneration == generation else { return nil }
+                    // The local escape shortcut wins over queued remote taps.
+                    if result == .emergency { return self.curtain.reset() }
+                    guard self.curtain.confirm(ticket, ids: ids, failed: result == .failed) else { return nil }
+                    return ticket
+                }) else { return }
+                self.emitTelemetry()
+                Task { await self.sendSessionStatus(curtainRevision: revision, warning: result.rawValue) }
+            }
         }
-        emitTelemetry()
+    }
+
+    // Called under the session lock before any asynchronous media cleanup.
+    private func resetCurtainLocked() {
+        let ticket = curtain.reset()
+        Task { @MainActor in
+            guard self.withLock({ self.curtain.revision == ticket }) else { return }
+            PrivacyCurtainController.shared.release(owner: self.curtainOwner)
+        }
     }
 
     @discardableResult
     public func shutdown() -> Task<Void, Never> {
-        withLock {
+        stopHost() ?? Task {}
+    }
+
+    private func stopHost(peerID: String? = nil, session: UInt64? = nil) -> Task<Void, Never>? {
+        guard withLock({
+            guard !self.pathUpdates.stopped,
+                  peerID == nil || self.connectedPeerID == peerID,
+                  session == nil || self.mediaSessionID == session else { return false }
             self.pathUpdates.stop()
             self.framePacer.reset()
             self.inputGeneration &+= 1
             self.admission.begin(0)
-        }
+            self.mediaSessionID = 0
+            self.clipboard.set(false, session: 0)
+            self.resetCurtainLocked()
+            return true
+        }) else { return nil }
         pathMonitor.cancel()
         keepalive.stopAll()
         return Task {
@@ -333,6 +397,7 @@ public final class HostSessionCoordinator: HostEventCallback, @unchecked Sendabl
         guard let (generation, replacing) = withLock({ () -> (UInt64, Bool)? in
             guard !self.pathUpdates.stopped else { return nil }
             let replacing = self.connectedPeerID != nil
+            if replacing { self.resetCurtainLocked() }
             self.inputGeneration &+= 1
             self.interaction = InteractionContext()
             self.admission.begin(0)
@@ -346,6 +411,8 @@ public final class HostSessionCoordinator: HostEventCallback, @unchecked Sendabl
             self.videoBudget = HostVideoBudget()
             self.currentBitrateKbps = 0
             self.mediaSessionID = sessionId
+            self.clipboard.set(false, session: 0)
+            self.lastInjectedClipboardHash = 0
             self.connectedPeerID = peerId
             self.connectedDevice = deviceName
             return (self.inputGeneration, replacing)
@@ -357,8 +424,9 @@ public final class HostSessionCoordinator: HostEventCallback, @unchecked Sendabl
 
     public func onClientDisconnected(peerId: String, reason: String) {
         guard let generation = withLock({ () -> UInt64? in
-            guard !self.pathUpdates.stopped else { return nil }
+            guard !self.pathUpdates.stopped, self.connectedPeerID == peerId else { return nil }
             self.inputGeneration &+= 1
+            self.resetCurtainLocked()
             self.tapCheck?.cancel()
             self.interaction = InteractionContext()
             self.admission.begin(0)
@@ -367,6 +435,8 @@ public final class HostSessionCoordinator: HostEventCallback, @unchecked Sendabl
             self.latestSelection = 0
             self.recentVisits = RecentWindowVisits()
             self.mediaSessionID = 0
+            self.clipboard.set(false, session: 0)
+            self.lastInjectedClipboardHash = 0
             self.framePacer.reset()
             self.videoBudget = HostVideoBudget()
             self.currentBitrateKbps = 0
@@ -385,10 +455,20 @@ public final class HostSessionCoordinator: HostEventCallback, @unchecked Sendabl
     }
 
     public func onControlEvent(event: FfiControlEvent) {
+        guard withLock({ !self.pathUpdates.stopped }) else { return }
+        // Issue a ticket in callback order, never call back into Tokio here.
+        if case let .toggleCurtain(enabled) = event {
+            setCurtainEnabled(enabled)
+            return
+        }
         // A restore sent immediately after layout metadata must run after activation.
         switch event {
+        case .clipboardSubscription(let enabled):
+            // Apply in wire order. Do not create an unstructured task for toggles.
+            withLock { self.clipboard.set(enabled, session: self.mediaSessionID) }
+            return
         case .selectWindow(_, 250, _, _): break
-        case .selectWindow, .toggleAudio, .launchApp, .closeWindow:
+        case .selectWindow, .toggleAudio, .launchApp, .closeWindow, .clipboardSync:
             let (generation, ticket) = withLock {
                 switch event {
                 case .selectWindow, .launchApp: self.latestSelection &+= 1
@@ -406,6 +486,7 @@ public final class HostSessionCoordinator: HostEventCallback, @unchecked Sendabl
     }
 
     public func onSemanticEvent(event: FfiSemanticEvent) {
+        guard withLock({ !self.pathUpdates.stopped }) else { return }
         switch event {
         case let .playbackState(paused, limit):
             // Keep order on the callback thread. Never call back into Tokio here.
@@ -528,9 +609,8 @@ public final class HostSessionCoordinator: HostEventCallback, @unchecked Sendabl
                 await pushStageSnapshot()
             }
 
-        case let .toggleCurtain(enabled):
-            setCurtainEnabled(enabled)
-            await sendSessionStatus()
+        case .toggleCurtain:
+            break // Processed synchronously in onControlEvent.
 
         case let .toggleAudio(enabled):
             let (changed, activePane, hasActiveVideo, host) = withLock { () -> (Bool, Int, Bool, FfiMoteHost?) in
@@ -553,26 +633,28 @@ public final class HostSessionCoordinator: HostEventCallback, @unchecked Sendabl
             emitTelemetry()
 
         case let .clipboardSync(mimeType, data, contentHash):
-            guard contentHash != withLock({ self.lastInjectedClipboardHash }) else { return }
-            withLock { self.lastInjectedClipboardHash = contentHash }
+            // Explicit paste is independent of the Mac-to-phone subscription.
             await MainActor.run {
+                guard self.withLock({ self.servingGeneration == self.inputGeneration && self.mediaSessionID != 0 }) else { return }
                 let pb = NSPasteboard.general
-                pb.clearContents()
-                if mimeType.hasPrefix("text/"), let str = String(data: data, encoding: .utf8) {
+                if mimeType == "text/plain", data.count <= 2_000_000, let str = String(data: data, encoding: .utf8) {
+                    pb.clearContents()
                     pb.setString(str, forType: .string)
-                } else if mimeType.hasPrefix("image/"), let img = NSImage(data: data) {
+                } else if mimeType.hasPrefix("image/"), data.count <= 3_500_000, let img = NSImage(data: data) {
+                    pb.clearContents()
                     pb.writeObjects([img])
-                } else if mimeType == "image/png" {
-                    pb.setData(data, forType: .png)
+                } else { return }
+                self.withLock {
+                    self.lastInjectedClipboardHash = contentHash
+                    self.clipboard.injected(pb.changeCount)
                 }
-                self.withLock { self.lastClipboardChangeCount = pb.changeCount }
             }
 
         case let .ping(sentTsUs):
             let nowUs = UInt64(Date().timeIntervalSince1970 * 1_000_000)
             sendControl(.pong(sentTsUs: sentTsUs, recvTsUs: nowUs))
 
-        case .requestUnlock, .sessionStatus, .pong:
+        case .requestUnlock, .sessionStatus, .pong, .clipboardSubscription:
             break
         }
     }
@@ -585,6 +667,7 @@ public final class HostSessionCoordinator: HostEventCallback, @unchecked Sendabl
         withLock {
             self.admission.begin(0)
             self.framePacer.reset()
+            self.sourceProgress = SourceProgress()
             self.interaction.selectWindow(requestID: request, supportsWholeWindow: wholeWindow)
             self.announced = nil
             self.followUntil = 0
@@ -614,7 +697,7 @@ public final class HostSessionCoordinator: HostEventCallback, @unchecked Sendabl
     }
 
     private func verifiedGeometry(_ stream: UInt64, at point: CGPoint? = nil) -> Bool {
-        let (epoch, target, shields) = withLock { (self.interaction.stream, self.canvasTarget, self.curtainIDs) }
+        let (epoch, target, shields) = withLock { (self.interaction.stream, self.canvasTarget, self.curtain.ids) }
         guard let target, epoch != 0, stream == 0 || stream == epoch else { return false }
         if let reason = target.currentRefusal() {
             revokeCapture(epoch, reason: reason)
@@ -624,13 +707,19 @@ public final class HostSessionCoordinator: HostEventCallback, @unchecked Sendabl
         return withLock { self.interaction.stream == epoch && self.admission.allows(epoch) }
     }
 
+    // Protected by the session lock. Capture recovery and control traffic
+    // must keep running while stale canvas inputs are rejected.
+    private var sourceHeld: Bool {
+        sourceProgress.blocks(stream: interaction.stream, encoded: encodedFrames)
+    }
+
     private func acceptsInput(_ window: UInt32, _ stream: UInt64, allowPopup: Bool = false,
                               selectingPane: Bool = false) -> Bool {
         withLock {
             self.servingGeneration == self.inputGeneration && self.connectedPeerID != nil
                 && self.admission.allows(self.interaction.stream, selectingPane: selectingPane)
                 && !self.videoPaused && !self.isActivatingWindow
-                && !self.changingPopupCrop
+                && !self.changingPopupCrop && !self.sourceHeld
                 && (allowPopup || (self.interaction.popup == 0 && self.popupMisses == 0
                     && (self.popupCrop == nil || self.lastPopupSignature != nil)))
                 && self.interaction.accepts(stream, window: window, active: self.activeWindowID)
@@ -1121,15 +1210,21 @@ public final class HostSessionCoordinator: HostEventCallback, @unchecked Sendabl
         withLock { self.servingGeneration == self.inputGeneration && self.latestSelection == id }
     }
 
+    private enum ForegroundResult {
+        case stable(SemanticWindowInfo, polls: Int, retried: Bool)
+        case unavailable(WindowRefusal)
+    }
+
     // Wait for activation, deminiaturization and Stage Manager animations
     // without accepting a different document if the requested one disappears.
     private func settledWindow(_ id: CGWindowID, pid: pid_t, selection: UInt64,
-                               onSample: (((SemanticWindowInfo, WindowRecord)?) -> Void)? = nil) async -> SemanticWindowInfo? {
+                               onSample: (((SemanticWindowInfo, WindowRecord)?) -> Void)? = nil) async -> ForegroundResult? {
         var samples = ForegroundSamples()
         // AX can acknowledge a raise while the previous document remains
         // frontmost. Permit one retry only within the same uninterrupted pair.
         var sibling = onSample != nil ? withLock { self.activeWindowPID == pid ? self.activeWindowID : nil } : nil
         var refusal: WindowRefusal = .moved
+        var retried = false
         polling: for attempt in 0..<40 {
             if attempt > 0 {
                 // Catch the actual raise promptly, but keep the full stability
@@ -1150,8 +1245,11 @@ public final class HostSessionCoordinator: HostEventCallback, @unchecked Sendabl
                     refusal = .focus
                     if live?.windowID != sibling || !record.allowsSharing {
                         sibling = nil
-                    } else if attempt == 6, let old = sibling {
+                    } else if attempt == 4, let old = sibling {
+                        // Retry while the next poll is still short. A matching
+                        // result always starts a new full stability interval.
                         sibling = nil
+                        retried = true
                         await semantic.retryDocumentRaise(id: id, pid: pid, frame: record.frame, from: old) { [weak self] in
                             self?.selectionIsCurrent(selection) == true
                         }
@@ -1159,7 +1257,7 @@ public final class HostSessionCoordinator: HostEventCallback, @unchecked Sendabl
                 }
             } else { sibling = nil }
             switch samples.observe(sample?.1) {
-            case .stable: return sample?.0
+            case .stable: return sample.map { .stable($0.0, polls: attempt + 1, retried: retried) }
             case .first: onSample?(sample)
             case .reset:
                 onSample?(nil)
@@ -1172,12 +1270,24 @@ public final class HostSessionCoordinator: HostEventCallback, @unchecked Sendabl
         }
         guard selectionIsCurrent(selection) else { return nil }
         if WindowRecord.current(id)?.pid != pid { refusal = .closed }
-        await reportUnavailable(id, reason: refusal.rawValue)
-        return nil
+        return .unavailable(refusal)
     }
 
-    private func settledWindow(_ window: SemanticWindowInfo, selection: UInt64) async -> SemanticWindowInfo? {
-        await settledWindow(window.windowID, pid: window.pid, selection: selection)
+    // A refusal can restart audio capture. Only handle it after retiring the
+    // old capture, and never on behalf of a superseded selection.
+    private func resolveForeground(_ result: ForegroundResult?, id: CGWindowID, selection: UInt64) async -> SemanticWindowInfo? {
+        guard !Task.isCancelled, selectionIsCurrent(selection), let result else { return nil }
+        switch result {
+        case .stable(let window, _, _): return window
+        case .unavailable(let reason):
+            await reportUnavailable(id, reason: reason.rawValue)
+            return nil
+        }
+    }
+
+    private func retireCapture(_ requested: Bool) async -> TimeInterval {
+        if requested { await capture.stop() }
+        return ProcessInfo.processInfo.systemUptime
     }
 
     private func activateWindowStream(windowID: CGWindowID, requestedMode: UInt8,
@@ -1198,7 +1308,11 @@ public final class HostSessionCoordinator: HostEventCallback, @unchecked Sendabl
 
         guard selectionIsCurrent(selection) else { return }
         let start = ProcessInfo.processInfo.systemUptime
-        let previous = ticket != nil && requestedMode == 0 && launchedPID == nil && windowID != 0
+        // prepareSelection revoked the old stream. Overlap its teardown with
+        // both activation and foreground sampling, but never a new stream.
+        let explicit = ticket != nil && windowID != 0 && launchedPID == nil
+        async let retiring = retireCapture(explicit)
+        let previous = explicit && requestedMode == 0
             ? WindowRecord.current(windowID) : nil
         let selectedID: CGWindowID
         let selectedPID: pid_t?
@@ -1209,13 +1323,9 @@ public final class HostSessionCoordinator: HostEventCallback, @unchecked Sendabl
             // An on-screen snapshot cannot resolve a minimized window. Look
             // up exactly the tapped ID, also when it has since gone off-screen.
             selectedID = windowID
-            // prepareSelection already revoked the old stream. Stop it during
-            // activation, retaining the encoder until its ordered drain.
-            async let retiring: Void = capture.stop()
             selectedPID = await semantic.restoreWindow(id: windowID) { [weak self] in
                 self?.selectionIsCurrent(selection) == true
             }
-            await retiring
         } else {
             let windows = await semantic.listWindows()
             let found = windows.first(where: { windowID == 0 ? $0.isFocused : $0.windowID == windowID })
@@ -1224,6 +1334,8 @@ public final class HostSessionCoordinator: HostEventCallback, @unchecked Sendabl
         }
         guard selectionIsCurrent(selection) else { return }
         guard let selectedPID else {
+            _ = await retiring
+            guard selectionIsCurrent(selection) else { return }
             await reportUnavailable(windowID, reason: WindowRefusal.closed.rawValue)
             return
         }
@@ -1254,7 +1366,10 @@ public final class HostSessionCoordinator: HostEventCallback, @unchecked Sendabl
                 return report
             })
         }
-        guard let win = settledTarget else { return }
+        let sampled = ProcessInfo.processInfo.systemUptime
+        let retired = await retiring
+        let drained = ProcessInfo.processInfo.systemUptime
+        guard let win = await resolveForeground(settledTarget, id: selectedID, selection: selection) else { return }
         var activeWin = win
 
         // Size a regular window at most once automatically. An explicit
@@ -1271,7 +1386,8 @@ public final class HostSessionCoordinator: HostEventCallback, @unchecked Sendabl
             if adjusted {
                 speculative?.task.cancel()
                 speculative = nil
-                guard let updated = await settledWindow(win, selection: selection) else { return }
+                let result = await settledWindow(win.windowID, pid: win.pid, selection: selection)
+                guard let updated = await resolveForeground(result, id: win.windowID, selection: selection) else { return }
                 activeWin = updated
             }
         }
@@ -1384,7 +1500,13 @@ public final class HostSessionCoordinator: HostEventCallback, @unchecked Sendabl
         let settleMs = Int((settled - activated) * 1000)
         let layoutMs = Int((prepared - settled) * 1000)
         let captureMs = Int((finished - prepared) * 1000)
-        Self.switchLog.debug("raiseMs=\(raiseMs) settleMs=\(settleMs) remainingLayoutMs=\(layoutMs) captureMs=\(captureMs) overlap=\(overlapped)")
+        let stopMs = explicit ? Int((retired - start) * 1000) : 0
+        let sampleMs = Int((sampled - activated) * 1000)
+        let stopWaitMs = Int((drained - sampled) * 1000)
+        let adjustMs = Int((settled - drained) * 1000)
+        if case let .stable(_, polls, retried)? = settledTarget {
+            Self.switchLog.debug("raiseMs=\(raiseMs) settleMs=\(settleMs) remainingLayoutMs=\(layoutMs) captureMs=\(captureMs) overlap=\(overlapped) stopMs=\(stopMs) sampleMs=\(sampleMs) stopWaitMs=\(stopWaitMs) adjustMs=\(adjustMs) polls=\(polls) retried=\(retried)")
+        }
         // Input is ready with the layout. Slow Dock enumeration must not block the first tap.
         Task { [weak self] in await self?.pushStageSnapshot() }
     }
@@ -1471,9 +1593,36 @@ public final class HostSessionCoordinator: HostEventCallback, @unchecked Sendabl
         }
     }
 
-    /// Re-runs fast column decomposition (~5ms visual carving or ~20ms AX) on the active window.
-    /// Updates pane pills silently if the user's current column didn't move (zero video blink!),
-    /// and smoothly re-carves if the active column expanded, shrank, or closed!
+    // Under the lock. A change outside a dedicated crop must not count
+    // as progress inside it. Only compare complete, confirmed windows.
+    private func canCheckSource(_ stream: UInt64) -> Bool {
+        interaction.stream == stream && admission.allows(stream) && !videoPaused && !isActivatingWindow
+            && servingGeneration == inputGeneration && activePaneIndex == WindowView.entire
+            && customLayout == nil && popupCrop == nil && lastPopupSignature == nil && !changingPopupCrop
+    }
+
+    private func checkSource(_ stream: UInt64, token: Int) {
+        let (decision, generation, count, pause) = withLock { () -> (SourceProgress.Decision, UInt64, UInt64, Bool) in
+            guard self.canCheckSource(stream) else { return (.wait, 0, 0, false) }
+            let held = self.sourceHeld
+            let decision = self.sourceProgress.observe(stream: stream, encoded: self.encodedFrames, token: token,
+                                                       now: ProcessInfo.processInfo.systemUptime)
+            let pause = !held && self.sourceHeld
+            if pause {
+                self.tapCheck?.cancel()
+                self.caretTask?.cancel()
+                self.verifiedGesture = nil
+            }
+            return (decision, self.servingGeneration, self.encodedFrames, pause)
+        }
+        if pause { Task { [weak self] in await self?.sendSessionStatus() } }
+        switch decision {
+        case .wait: break
+        case .restart: inputEvents.continuation.yield((generation, .sourceStalled(stream, count)))
+        case .stop: revokeCapture(stream, reason: .unavailable)
+        }
+    }
+
     private func recheckActiveWindowLayout(requireConfirmation: Bool) async {
         let state = withLock { () -> (CGWindowID, pid_t, String, String, String, CGRect, CGFloat, String, [DecomposedRegion], Int, CGRect, UInt64, ScrollCalibration?, [CGFloat])? in
             guard self.admission.allows(self.interaction.stream),
@@ -1508,6 +1657,11 @@ public final class HostSessionCoordinator: HostEventCallback, @unchecked Sendabl
         let upper = oldPanes.first { $0.role == .subTop && $0.axSubrole == "scroll-horizontal" }?.rect
             ?? pending?.upperPane
         if upper != nil && withLock({ ProcessInfo.processInfo.systemUptime - self.lastLayoutScroll <= 0.24 }) { return }
+        let observed = withLock { self.interaction.stream }
+        var sample: (@Sendable (Int) -> Void)?
+        if requireConfirmation, oldIdx == WindowView.entire {
+            sample = { [weak self] token in self?.checkSource(observed, token: token) }
+        }
         let recheck = await decomposer.recheckColumnsFast(
             windowID: winID,
             pid: pid,
@@ -1518,7 +1672,7 @@ public final class HostSessionCoordinator: HostEventCallback, @unchecked Sendabl
             previousStrategy: strategy,
             topBarHeight: topBarH,
             scrollCuts: cuts,
-            scrollUpperPane: upper
+            scrollUpperPane: upper, onVisualSample: sample
         )
         let newPanes = recheck.regions
         let newRailActions = recheck.railActions
@@ -2112,7 +2266,7 @@ public final class HostSessionCoordinator: HostEventCallback, @unchecked Sendabl
     }
 
     private func publishStage(_ windows: [SemanticWindowInfo]) async {
-        let apps = await semantic.listRunningAndInstalledApps()
+        let apps = await semantic.listRunningAndInstalledApps(limit: 20)
         let activeID = withLock({ self.activeWindowID }) ?? 0
 
         let summaries = windows.map {
@@ -2130,7 +2284,7 @@ public final class HostSessionCoordinator: HostEventCallback, @unchecked Sendabl
                 thumbnailWebp: semantic.appIconPNG(bundleID: $0.bundleID, pixelSize: 96)
             )
         }
-        let dockApps = apps.prefix(20).map {
+        let dockApps = apps.map {
             FfiDockApp(
                 appName: $0.appName,
                 bundleId: $0.bundleID,
@@ -2205,31 +2359,31 @@ public final class HostSessionCoordinator: HostEventCallback, @unchecked Sendabl
                 }
 
                 // 5. Sync Mac -> Phone clipboard (Text + compressed Image <= 3.5 MB) when changed externally.
-                let clipUpdate: (String, Data, UInt64)? = await MainActor.run {
-                    let pb = NSPasteboard.general
-                    let count = pb.changeCount
-                    let prev = self.withLock { self.lastClipboardChangeCount }
-                    guard count != prev else { return nil }
-                    self.withLock { self.lastClipboardChangeCount = count }
-                    // Skip pairing codes and other concealed items before reading any payload.
-                    guard pb.types?.contains(Self.concealedPasteboardType) == false else { return nil }
-                    if let text = pb.string(forType: .string), pb.changeCount == count, !text.isEmpty,
-                       let data = text.data(using: .utf8), data.count <= 2_000_000 {
-                        let hash = Self.fnv1a64(data)
-                        if hash == self.withLock({ self.lastInjectedClipboardHash }) { return nil }
-                        self.withLock { self.lastInjectedClipboardHash = hash }
-                        return ("text/plain", data, hash)
+                if let permit = self.withLock({ self.clipboard.permit }) {
+                    let clipUpdate: (String, Data, UInt64)? = await MainActor.run {
+                        guard self.withLock({ self.clipboard.permit == permit }) else { return nil }
+                        let pb = NSPasteboard.general
+                        let count = pb.changeCount
+                        guard self.withLock({ self.clipboard.shouldRead(count, under: permit) }) else { return nil }
+                        // Skip pairing codes and other concealed items before reading any payload.
+                        guard pb.types?.contains(Self.concealedPasteboardType) == false else { return nil }
+                        if let text = pb.string(forType: .string), pb.changeCount == count, !text.isEmpty,
+                           let data = text.data(using: .utf8), data.count <= 2_000_000 {
+                            let hash = Self.fnv1a64(data)
+                            if hash == self.withLock({ self.lastInjectedClipboardHash }) { return nil }
+                            return ("text/plain", data, hash)
+                        }
+                        if let (mime, imgData) = Self.extractCompressedPasteboardImage(from: pb), pb.changeCount == count {
+                            let hash = Self.fnv1a64(imgData)
+                            if hash == self.withLock({ self.lastInjectedClipboardHash }) { return nil }
+                            return (mime, imgData, hash)
+                        }
+                        return nil
                     }
-                    if let (mime, imgData) = Self.extractCompressedPasteboardImage(from: pb), pb.changeCount == count {
-                        let hash = Self.fnv1a64(imgData)
-                        if hash == self.withLock({ self.lastInjectedClipboardHash }) { return nil }
-                        self.withLock { self.lastInjectedClipboardHash = hash }
-                        return (mime, imgData, hash)
+                    if let (mime, data, hash) = clipUpdate,
+                       let host = self.withLock({ self.clipboard.permit == permit ? self.ffiHost : nil }) {
+                        try? host.sendClipboardUpdate(sessionId: permit.session, mimeType: mime, data: data, contentHash: hash)
                     }
-                    return nil
-                }
-                if let (mime, data, hash) = clipUpdate {
-                    self.sendControl(.clipboardSync(mimeType: mime, data: data, contentHash: hash))
                 }
 
                 // Faster, small progress beacons only during active video.
@@ -2265,23 +2419,18 @@ public final class HostSessionCoordinator: HostEventCallback, @unchecked Sendabl
             self.activePanes = []
             self.activeWindowFrame = .zero
             self.lastPopupSignature = nil
-            self.curtainEnabled = false
-            self.curtainIDs = []
             self.audioEnabled = false
             self.activeLayoutLabel = "Idle"
-        }
-        await MainActor.run {
-            SharedCurtain.controller.setEnabled(false)
         }
         await semantic.restoreAdjustedWindows()
     }
 
-    private func sendSessionStatus() async {
-        let (curtain, audio, host, stream, latest, captured, encoded) = withLock {
+    private func sendSessionStatus(curtainRevision: UInt64? = nil, warning: String = "") async {
+        let (generation, audio, host, stream, latest, captured, encoded, held) = withLock {
             let active = !self.videoPaused && self.admission.allows(self.interaction.stream)
-            return (self.curtainEnabled, self.audioEnabled, self.ffiHost,
+            return (self.inputGeneration, self.audioEnabled, self.ffiHost,
                     active ? self.interaction.stream : 0, active ? self.latestEncodedCaptureUs : 0,
-                    active ? self.capturedFrames : 0, active ? self.encodedFrames : 0)
+                    active ? self.capturedFrames : 0, active ? self.encodedFrames : 0, active && self.sourceHeld)
         }
         let pathInfo = host?.connectionPathInfo()
         withLock {
@@ -2289,13 +2438,19 @@ public final class HostSessionCoordinator: HostEventCallback, @unchecked Sendabl
             self.videoBudget.pathKind = pathInfo.pathKind
             self.videoBudget.rttMs = pathInfo.rttMs
         }
+        guard let enabled = withLock({ () -> Bool? in
+            guard !self.pathUpdates.stopped, self.inputGeneration == generation,
+                  self.connectedPeerID != nil,
+                  curtainRevision == nil || curtainRevision == self.curtain.revision else { return nil }
+            return self.curtain.enabled
+        }) else { return }
         sendControl(.sessionStatus(
             path: pathInfo?.pathKind ?? 0,
             rttMs: pathInfo?.rttMs ?? 0,
             screenLocked: false,
-            curtainEnabled: curtain,
+            curtainEnabled: enabled,
             audioEnabled: audio,
-            warning: "",
+            warning: warning.isEmpty && held ? "capture_stalled" : warning,
             videoStreamId: stream, latestCaptureUs: latest, capturedFrames: captured,
             encodedFrames: encoded, writtenFrames: 0, skippedFrames: 0
         ))
@@ -2325,6 +2480,8 @@ public final class HostSessionCoordinator: HostEventCallback, @unchecked Sendabl
             return HostTelemetrySnapshot(
                 connectedDevice: self.connectedDevice,
                 connectedPeerID: self.connectedPeerID,
+                sessionID: self.mediaSessionID,
+                curtainFailed: self.curtain.failed,
                 activeWindowTitle: self.activeWindowTitle.isEmpty ? nil : self.activeWindowTitle,
                 activeLayoutMode: self.activeLayoutLabel,
                 network: HostNetwork(system: self.systemNetwork,
@@ -2333,7 +2490,7 @@ public final class HostSessionCoordinator: HostEventCallback, @unchecked Sendabl
                                      routeRevision: pathInfo?.routeRevision ?? 0,
                                      sentPackets: pathInfo?.sentPackets ?? 0, receivedPackets: pathInfo?.receivedPackets ?? 0),
                 targetBitrateKbps: self.currentBitrateKbps,
-                curtainEnabled: self.curtainEnabled,
+                curtainEnabled: self.curtain.enabled,
                 audioEnabled: self.audioEnabled,
                 isStreaming: self.encoder != nil
             )
@@ -2455,9 +2612,4 @@ public final class HostSessionCoordinator: HostEventCallback, @unchecked Sendabl
         defer { lock.unlock() }
         return body()
     }
-}
-
-@MainActor
-private enum SharedCurtain {
-    static let controller = PrivacyCurtainController()
 }

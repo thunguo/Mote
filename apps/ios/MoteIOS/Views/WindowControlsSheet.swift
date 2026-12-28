@@ -64,8 +64,9 @@ struct WindowControlsSheet: View {
                         row(session.audioEnabled ? L10n.macAudioOn : L10n.macAudioForward,
                             session.audioEnabled ? "speaker.wave.2.fill" : "speaker.slash") { session.toggleAudio() }
                         divider
-                        row(session.curtainEnabled ? L10n.privacyOn : L10n.privacyCurtain,
+                        row(session.curtainPending ? L10n.t("等待 Mac 确认幕布", "Confirming curtain…") : (session.curtainEnabled ? L10n.privacyOn : L10n.privacyCurtain),
                             session.curtainEnabled ? "eye.slash.fill" : "eye") { session.toggleCurtain() }
+                            .disabled(session.curtainPending)
                         divider
                         HStack {
                             row(L10n.t("手机放大", "Zoom In"), "plus.magnifyingglass") { step(1.5) }

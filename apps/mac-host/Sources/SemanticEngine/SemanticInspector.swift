@@ -120,6 +120,8 @@ public struct InstalledAppInfo: Sendable {
 /// - Never recursively crawls deep DOM trees; uses targeted depth-bounded queries only.
 public final class SemanticInspector: @unchecked Sendable {
     private let axQueue = DispatchQueue(label: "mote.semantic.ax", qos: .userInitiated)
+    // Scanning application bundles must not queue in front of an AX raise or tap.
+    private let catalogQueue = DispatchQueue(label: "mote.semantic.catalog", qos: .utility)
     // Only touched on axQueue. No selected text or document content is read.
     private enum TapTarget {
         case field(AXUIElement, secure: Bool)
@@ -1227,13 +1229,15 @@ public final class SemanticInspector: @unchecked Sendable {
         if !app.isActive, authorized() { app.activate(options: []) }
     }
 
-    public func listRunningAndInstalledApps() async -> [InstalledAppInfo] {
-        await withCheckedContinuation { cont in
-            axQueue.async {
+    public func listRunningAndInstalledApps(limit: Int = .max) async -> [InstalledAppInfo] {
+        guard limit > 0 else { return [] }
+        return await withCheckedContinuation { cont in
+            catalogQueue.async {
                 let running = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
                 let runningBundles = Set(running.compactMap(\.bundleIdentifier))
                 var seen = Set<String>()
                 var out: [InstalledAppInfo] = []
+                defer { cont.resume(returning: out) }
 
                 for app in running {
                     guard let bid = app.bundleIdentifier, !seen.contains(bid) else { continue }
@@ -1244,6 +1248,7 @@ public final class SemanticInspector: @unchecked Sendable {
                         appPath: app.bundleURL?.path ?? "",
                         isRunning: true
                     ))
+                    if out.count == limit { return }
                 }
 
                 let appDirs = ["/Applications", "/System/Applications", NSHomeDirectory() + "/Applications"]
@@ -1263,9 +1268,9 @@ public final class SemanticInspector: @unchecked Sendable {
                             appPath: fullPath,
                             isRunning: runningBundles.contains(bid)
                         ))
+                        if out.count == limit { return }
                     }
                 }
-                cont.resume(returning: out)
             }
         }
     }

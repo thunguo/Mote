@@ -458,6 +458,9 @@ pub enum FfiControlEvent {
         sent_ts_us: u64,
         recv_ts_us: u64,
     },
+    ClipboardSubscription {
+        enabled: bool,
+    },
 }
 
 impl FfiControlEvent {
@@ -493,6 +496,9 @@ impl FfiControlEvent {
             control_message::Payload::RequestUnlock(v) => Some(Self::RequestUnlock {
                 password: v.password,
             }),
+            control_message::Payload::ClipboardSubscription(v) => {
+                Some(Self::ClipboardSubscription { enabled: v.enabled })
+            }
             control_message::Payload::ClipboardSync(v) => Some(Self::ClipboardSync {
                 mime_type: v.mime_type,
                 data: v.data,
@@ -569,6 +575,9 @@ impl FfiControlEvent {
             }
             Self::RequestUnlock { password } => {
                 control_message::Payload::RequestUnlock(v1::RequestUnlock { password })
+            }
+            Self::ClipboardSubscription { enabled } => {
+                control_message::Payload::ClipboardSubscription(v1::ClipboardSubscription { enabled })
             }
             Self::ClipboardSync {
                 mime_type,
@@ -1396,6 +1405,18 @@ mod tests {
         let encoded = message.encode_to_vec();
         let wire = v1::SemanticMessage::decode(encoded.as_slice()).unwrap();
         assert_eq!(FfiSemanticEvent::from_proto(wire).unwrap().into_proto(), message);
+    }
+
+    #[test]
+    fn clipboard_subscription_is_explicit_and_independent_of_clipboard_data() {
+        for enabled in [false, true] {
+            let event = FfiControlEvent::ClipboardSubscription { enabled };
+            let wire = event.into_proto().encode_to_vec();
+            let decoded = v1::ControlMessage::decode(wire.as_slice()).unwrap();
+            assert!(matches!(FfiControlEvent::from_proto(decoded),
+                Some(FfiControlEvent::ClipboardSubscription { enabled: value }) if value == enabled));
+        }
+        assert!(FfiControlEvent::from_proto(v1::ControlMessage::default()).is_none());
     }
 
     #[test]

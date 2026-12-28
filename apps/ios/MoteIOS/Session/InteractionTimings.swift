@@ -459,6 +459,18 @@ struct VideoProgressWatch {
         if displayed != 0 && displayed < latest && behindSince == nil { behindSince = now }
     }
 
+    /// The independent window sample changed but the encoder stopped.
+    /// A redraw of the old texture cannot satisfy this lower bound.
+    mutating func sourceStopped(stream: UInt64, lastEncoded: UInt64, at now: UInt64) -> Bool {
+        guard stream == self.stream, stream != 0, lastEncoded >= stream,
+              lastEncoded < UInt64.max, lastEncoded >= latest, lastEncoded >= displayed else { return false }
+        latest = lastEncoded + 1
+        reportAt = now
+        if behindSince == nil { behindSince = now }
+        stalled = true
+        return true
+    }
+
     mutating func presented(_ capture: UInt64, at now: UInt64) {
         guard stream != 0, capture >= stream, capture > displayed else { return }
         displayed = capture

@@ -49,12 +49,8 @@ impl Sample {
             lost: stats.lost_packets.saturating_sub(stats.lost_plpmtud_probes),
             congestion: stats.congestion_events,
             bytes: stats.udp_tx.bytes.saturating_add(stats.udp_rx.bytes),
-            data: stats
-                .frame_tx
-                .stream
-                .saturating_add(stats.frame_rx.stream)
-                .saturating_add(stats.frame_tx.datagram)
-                .saturating_add(stats.frame_rx.datagram),
+            // DATAGRAM is reserved for relay probes. Application data uses streams.
+            data: stats.frame_tx.stream.saturating_add(stats.frame_rx.stream),
         }
     }
 
@@ -421,6 +417,10 @@ mod tests {
         stats.lost_plpmtud_probes += 1;
         stats.udp_rx.datagrams += 20;
         stats.frame_rx.datagram += 2;
+        stats.frame_tx.datagram += 3;
+        let probes = Sample::new(initial.id, 1, stats).delta(&initial).unwrap();
+        assert_eq!(probes.data, 0);
+        stats.frame_rx.stream += 2;
         stats.congestion_events += 1;
         let delta = Sample::new(initial.id, 1, stats).delta(&initial).unwrap();
         assert_eq!(

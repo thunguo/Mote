@@ -137,6 +137,7 @@ public final class MoteClientSession: ObservableObject {
     }
     @Published public var isInputBarPresented: Bool = false {
         didSet {
+            if isInputBarPresented { returnPane = nil }
             if !isInputBarPresented && oldValue {
                 resetTap()
                 focusedTapID = 0
@@ -166,7 +167,7 @@ public final class MoteClientSession: ObservableObject {
         guard let tap = pendingTap else { return false }
         return tap.navigationHit == nil
     }
-    private var returnPane: WindowMemory.Viewport?
+    private var returnPane: WindowMemory.InspectorVisit?
     @Published var followPanes = UserDefaults.standard.object(forKey: "mote.ios.followPanes") as? Bool ?? true {
         didSet {
             UserDefaults.standard.set(followPanes, forKey: "mote.ios.followPanes")
@@ -181,7 +182,8 @@ public final class MoteClientSession: ObservableObject {
     private let semanticQueue = DispatchQueue(label: "mote.ios.semantic.send", qos: .userInitiated)
 
     // Native Terminal (PTY) state
-    @Published public var terminalTranscript: String = ""
+    private var terminalBuffer = TerminalTranscript()
+    @Published public private(set) var terminalTranscript: String = ""
     @Published public var isTerminalRunning: Bool = false
     @Published public var terminalExitStatus: Int32? = nil
 
@@ -194,11 +196,20 @@ public final class MoteClientSession: ObservableObject {
     @Published public var activeFilePreview: FilePreviewModel? = nil
 
     // Session telemetry, audio, clipboard & keepalive
-    @Published public var curtainEnabled: Bool = false
+    @Published private(set) var curtain = CurtainFeedback()
+    public var curtainEnabled: Bool { curtain.enabled }
+    var curtainPending: Bool { curtain.pending != nil }
+    private var curtainTimeout: Task<Void, Never>?
     @Published public var audioEnabled: Bool = false
-    @Published public var autoSyncClipboardOnForeground: Bool = UserDefaults.standard.object(forKey: "mote.ios.auto_sync_clipboard") as? Bool ?? true {
+    @Published var clipboard = ClipboardPreferences() {
         didSet {
-            UserDefaults.standard.set(autoSyncClipboardOnForeground, forKey: "mote.ios.auto_sync_clipboard")
+            guard clipboard != oldValue else { return }
+            clipboard.save()
+            if clipboard.uploads != oldValue.uploads {
+                lastClipboardChangeCount = clipboard.uploads ? UIPasteboard.general.changeCount : nil
+                lastClipboardHash = 0
+            }
+            if clipboard.downloads != oldValue.downloads { updateClipboardSubscription() }
         }
     }
     @Published private(set) var toastMessage: String?
@@ -278,7 +289,7 @@ public final class MoteClientSession: ObservableObject {
     @Published private(set) var targetKbps: UInt32 = 0
     @Published private(set) var playbackLimit: UInt32 = 0
     private var needsIDR = false
-    private var lastClipboardChangeCount: Int = UIPasteboard.general.changeCount
+    private var lastClipboardChangeCount: Int?
     private var lastClipboardHash: UInt64 = 0
 
     private let impactLight = UIImpactFeedbackGenerator(style: .light)
@@ -414,7 +425,7 @@ public final class MoteClientSession: ObservableObject {
         } else if case .connected = connectionState {
             resumeFeedback()
             refreshStageSnapshot()
-            if autoSyncClipboardOnForeground {
+            if clipboard.uploads {
                 syncPhoneClipboardIfChanged()
             }
         }
@@ -425,6 +436,7 @@ public final class MoteClientSession: ObservableObject {
         backgrounded = true
         endMigration()
         bridge?.invalidateActions()
+        updateClipboardSubscription()
         clearNetworkReadings()
         resetProgress(canvas.stream)
         connectionWatch = ConnectionWatch()
@@ -433,6 +445,7 @@ public final class MoteClientSession: ObservableObject {
         frameTimeout?.cancel()
         invalidateInput()
         invalidateMenus()
+        returnPane = nil
         decoder?.setPaused(true)
         guard isPairedConnectedShellVisible, !userRequestedDisconnect else { return }
         sendPlaybackState(force: true)
@@ -582,6 +595,8 @@ public final class MoteClientSession: ObservableObject {
     }
 
     public func disconnect() {
+        curtainTimeout?.cancel()
+        curtain = CurtainFeedback()
         userRequestedDisconnect = true
         pathChangeTask?.cancel()
         pathChangeTask = nil
@@ -935,19 +950,33 @@ public final class MoteClientSession: ObservableObject {
     }
 
     var canNavigatePanes: Bool {
-        guard case .connected = connectionState, !backgrounded, !verifyingRoute, opening == nil, pendingPopupAction == nil,
+        guard case .connected = connectionState, !backgrounded, !verifyingRoute, !videoStalled, opening == nil, pendingPopupAction == nil,
               let meta = layoutMeta, !meta.popupView, editorLayout == nil, actionMenu == nil,
               activeCarvedWindowID == meta.windowID, activeWindowID == meta.windowID else { return false }
         return !isAwaitingFirstFrame || holdingPane
     }
 
     public func selectPane(_ paneIndex: Int) {
+        selectPane(paneIndex, origin: nil)
+    }
+
+    private func selectPane(_ paneIndex: Int, origin: WindowMemory.Viewport?) {
         guard allowLeavingInput() else { return }
         guard canNavigatePanes, let meta = layoutMeta,
               paneIndex == meta.overviewIndex || paneIndex == 255 || meta.panes.indices.contains(paneIndex)
         else { return }
+        if followPanes, canSendCanvasInput, !isInputBarPresented, !meta.hasCustomLayout,
+           meta.panes.indices.contains(paneIndex), meta.panes[paneIndex].role == "inspector",
+           let current = activeViewport,
+           windowMemory.resumeTarget(id: meta.windowID, available: windows.compactMap(windowKey)) == current.window {
+            if paneIndex != activePaneIndex {
+                returnPane = windowMemory.inspectorVisit(from: current, origin: origin, to: paneIndex,
+                                                        in: meta.panes.indices.map { meta.paneKey($0) })
+            }
+        } else {
+            returnPane = nil
+        }
         invalidateInput()
-        returnPane = nil
         MoteHaptics.selection()
         if awaitingPaneRestore || activePaneIndex != paneIndex {
             performance.start(.pane, at: MediaTelemetry.now())
@@ -967,7 +996,8 @@ public final class MoteClientSession: ObservableObject {
         guard canNavigatePanes, canSendCanvasInput, let meta = layoutMeta,
               meta.activeMode == WindowMemory.entireWindow, meta.panes.indices.contains(activePaneIndex) else { return }
         invalidateInput()
-        returnPane = nil
+        // Asking for sharper pixels in the same inspector is not navigation.
+        if returnPane?.inspector.matches(meta.paneKey(activePaneIndex)) != true { returnPane = nil }
         performance.start(.pane, at: MediaTelemetry.now())
         requestMacPane(activePaneIndex, for: meta)
     }
@@ -1059,10 +1089,8 @@ public final class MoteClientSession: ObservableObject {
                                                 current: activePaneIndex,
                                                 age: ProcessInfo.processInfo.systemUptime - tap.started),
               destination != activePaneIndex else { return }
-        selectPane(destination)
-        if meta.panes[destination].role == "inspector" {
-            returnPane = tap.origin
-        } else {
+        selectPane(destination, origin: tap.origin)
+        if meta.panes[destination].role != "inspector" {
             // An inspector may open after the initial AX hit. Keep only that short-lived follow-up.
             tap.pane = destination
             tap.navigationHit = false
@@ -1110,9 +1138,17 @@ public final class MoteClientSession: ObservableObject {
     }
 
     public func toggleCurtain() {
-        curtainEnabled.toggle()
+        guard case .connected = connectionState, !backgrounded, !verifyingRoute,
+              let requested = curtain.request() else { return }
         impactLight.impactOccurred()
-        sendControl(.toggleCurtain(enabled: curtainEnabled))
+        sendControl(.toggleCurtain(enabled: requested))
+        curtainTimeout?.cancel()
+        curtainTimeout = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            guard !Task.isCancelled, let self, self.curtain.pending == requested else { return }
+            self.curtain.timeout()
+            self.showToast(L10n.t("未收到幕布确认，请检查 Mac", "Curtain unconfirmed. Check your Mac."), icon: "eye.trianglebadge.exclamationmark")
+        }
     }
 
     public func toggleAudio() {
@@ -1126,7 +1162,11 @@ public final class MoteClientSession: ObservableObject {
         sendControl(.toggleAudio(enabled: audioEnabled))
     }
 
-    // MARK: - Zero-Nag Bidirectional Clipboard (Text + Image)
+    // MARK: - Explicit paste and directional automatic clipboard
+
+    private func updateClipboardSubscription() {
+        sendControl(.clipboardSubscription(enabled: clipboard.downloads && !backgrounded))
+    }
 
     /// Called by iOS 16+ native `PasteButton` (ZERO system permission prompt!) to send text directly to Mac.
     public func pushClipboardTextToMac(_ text: String, alsoCommitToFocusedInput: Bool = false) {
@@ -1151,14 +1191,16 @@ public final class MoteClientSession: ObservableObject {
         showToast(L10n.toastPushedToMacImage)
     }
 
-    /// Triggered once upon returning to foreground when `autoSyncClipboardOnForeground` is enabled
+    /// Only upload changes since opt-in on this connection
     /// and `UIPasteboard.general.changeCount` changed (avoiding aggressive 250ms polling!).
     public func syncPhoneClipboardIfChanged() {
-        guard !awaitingInputTarget, !focusInput.isSecure else { return }
+        guard clipboard.uploads, !backgrounded, !verifyingRoute,
+              case .connected = connectionState, !awaitingInputTarget, !focusInput.isSecure else { return }
         let pb = UIPasteboard.general
         let count = pb.changeCount
-        guard count != lastClipboardChangeCount else { return }
+        let previous = lastClipboardChangeCount
         lastClipboardChangeCount = count
+        guard let previous, count != previous else { return }
 
         if pb.hasStrings, let str = pb.string, !str.isEmpty, let data = str.data(using: .utf8), data.count <= 2_000_000 {
             let hash = Self.fnv1a64(data)
@@ -1396,6 +1438,8 @@ public final class MoteClientSession: ObservableObject {
 
     public func startTerminal(cols: UInt32 = 58, rows: UInt32 = 30, cwd: String = "") {
         guard !verifyingRoute else { return }
+        terminalBuffer = TerminalTranscript(cols: cols, rows: rows)
+        terminalTranscript = ""
         terminalExitStatus = nil
         isTerminalRunning = true
         sendSemantic(.terminalCommand(kind: 0, data: Data(), cols: cols, rows: rows, cwd: cwd))
@@ -1412,10 +1456,12 @@ public final class MoteClientSession: ObservableObject {
     }
 
     public func resizeTerminal(cols: UInt32, rows: UInt32) {
+        terminalBuffer.resize(cols: cols, rows: rows)
         sendSemantic(.terminalCommand(kind: 2, data: Data(), cols: cols, rows: rows, cwd: ""))
     }
 
     public func clearTerminalTranscript() {
+        terminalBuffer.clear()
         terminalTranscript = ""
     }
 
@@ -1439,7 +1485,7 @@ public final class MoteClientSession: ObservableObject {
         guard case .connected = connectionState, let client = ffiClient, let current = bridge else { return }
         if verifyingRoute {
             switch event {
-            case .ping, .viewportConfig: break
+            case .ping, .viewportConfig, .clipboardSubscription: break
             default: return
             }
         }
@@ -1538,11 +1584,15 @@ public final class MoteClientSession: ObservableObject {
     // MARK: - Inbound Callbacks from Rust Core
 
     fileprivate func handleConnected(hostName: String) {
+        curtainTimeout?.cancel()
+        curtain = CurtainFeedback()
         performance.finish(.redial, route: connectionPathKind, at: MediaTelemetry.now())
         reconnectTask?.cancel()
         reconnectTask = nil
         canvas = CanvasContinuity()
         connectionState = .connected(hostName: hostName)
+        lastClipboardChangeCount = clipboard.uploads ? UIPasteboard.general.changeCount : nil
+        lastClipboardHash = 0
         isPairedConnectedShellVisible = true
         sendViewportConfig(size: UIScreen.main.bounds.size, preferredMode: 0)
         // Seamlessly resume active view & audio preference after a Wi-Fi <-> 5G or wake reconnect!
@@ -1575,6 +1625,8 @@ public final class MoteClientSession: ObservableObject {
     }
 
     fileprivate func handleDisconnected(reason: String, timedOut: Bool = false) {
+        curtainTimeout?.cancel()
+        curtain = CurtainFeedback()
         let immediate = timedOut || routeRecovery.shouldRedialImmediately(reason: reason)
         connectionWatch = ConnectionWatch()
         if !receipts.isEmpty {
@@ -1600,10 +1652,13 @@ public final class MoteClientSession: ObservableObject {
 
     fileprivate func handleControlEvent(_ event: FfiControlEvent) {
         switch event {
-        case let .sessionStatus(path, rtt, _, curtain, audio, _, stream, latest, captured, encoded, written, skipped):
+        case let .sessionStatus(path, rtt, _, curtain, audio, warning, stream, latest, captured, encoded, written, skipped):
             let now = MediaTelemetry.now()
             if !backgrounded, stream != 0, stream == layoutMeta?.streamID, stream == canvas.stream {
                 videoWatch.report(stream: stream, encoded: latest, at: now)
+                if warning == "capture_stalled", videoWatch.sourceStopped(stream: stream, lastEncoded: latest, at: now) {
+                    pauseForVideo()
+                }
                 let counts = VideoCounts(captured: captured, encoded: encoded, written: written, skipped: skipped)
                 if videoCounts != counts { videoCounts = counts }
                 let totals = media.totals
@@ -1612,7 +1667,17 @@ public final class MoteClientSession: ObservableObject {
             }
             connectionWatch.heardHost(at: now)
             if !backgrounded { readings.remote(.init(path, rtt), at: now) }
-            self.curtainEnabled = curtain
+            var feedback = self.curtain
+            let notice = feedback.report(enabled: curtain, warning: warning)
+            if feedback != self.curtain { self.curtain = feedback }
+            if feedback.pending == nil { curtainTimeout?.cancel() }
+            switch notice {
+            case .failed:
+                showToast(L10n.t("未能遮住全部屏幕，幕布已关闭", "Could not cover every display. Curtain off."), icon: "exclamationmark.triangle")
+            case .emergency:
+                showToast(L10n.t("已从 Mac 解除幕布", "Curtain released on Mac"), icon: "eye")
+            case nil: break
+            }
             if self.audioEnabled != audio {
                 self.audioEnabled = audio
                 if audio { self.audioPlayer.start() } else { self.audioPlayer.stop() }
@@ -1626,7 +1691,8 @@ public final class MoteClientSession: ObservableObject {
                 checkRouteRecovery(at: now)
             }
         case let .clipboardSync(mimeType, data, contentHash):
-            guard contentHash != lastClipboardHash else { return }
+            guard clipboard.downloads, !backgrounded, !verifyingRoute,
+                  !focusInput.isSecure, contentHash != lastClipboardHash else { return }
             lastClipboardHash = contentHash
             if mimeType.hasPrefix("text/"), let str = String(data: data, encoding: .utf8) {
                 UIPasteboard.general.string = str
@@ -1742,6 +1808,12 @@ public final class MoteClientSession: ObservableObject {
             let allowReflow = !isInputBarPresented && editorLayout == nil
                 && actionMenu == nil && pendingPopupAction == nil && !popupView && previous?.popupView == false
                 && !hasCustomLayout && previous?.hasCustomLayout == false && !backgrounded
+            if let visit = returnPane,
+               !allowReflow || !followPanes || opening != nil || interrupted
+                || windowMemory.resumeTarget(id: windowId, available: windows.compactMap(windowKey)) != visit.origin.window
+                || !visit.isValid(in: keys) {
+                returnPane = nil
+            }
             if let initial = editorLayout, initial.layoutID != layoutID || popupView {
                 if !matchesRequestedLayout(panes, custom: hasCustomLayout, top: contentTop, preferred: preferredColumn) {
                     layoutWarning = L10n.t("窗口已改变，请重新调整分栏。", "The window changed. Please adjust the layout again.")
@@ -1824,9 +1896,10 @@ public final class MoteClientSession: ObservableObject {
                                                   custom: hasCustomLayout, wholeAvailable: true)
                 } else if let saved = returnPane, !panes.contains(where: { $0.role == "inspector" }) {
                     returnPane = nil
-                    if allowReflow, followPanes, saved.window == window,
+                    if let window, let previous, !isAwaitingFirstFrame,
                        panes.indices.contains(selected) || activeMode == WindowMemory.entireWindow {
-                        target = windowMemory.prepareReturn(from: saved, in: keys)
+                        let old = previous.panes.indices.map { previous.paneKey($0) }
+                        target = windowMemory.closeInspector(saved, in: window, from: old, to: keys)
                     }
                 }
                 if let target, target != activePaneIndex {
@@ -1907,13 +1980,8 @@ public final class MoteClientSession: ObservableObject {
             let heading = kind == "menu" ? L10n.t("快捷菜单", "Context Menu") : (title.isEmpty ? L10n.macAlert : title)
             actionMenu = ActionMenu(id: id, title: heading, message: message, items: items)
         case let .terminalOutput(data, exited, exitCode):
-            if !data.isEmpty, let chunk = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .ascii) {
-                let cleaned = Self.stripAnsiSequences(chunk)
-                self.terminalTranscript.append(cleaned)
-                if self.terminalTranscript.count > 48_000 {
-                    self.terminalTranscript = String(self.terminalTranscript.suffix(36_000))
-                }
-            }
+            let transcript = terminalBuffer.append(data, exited: exited)
+            if transcript != terminalTranscript { terminalTranscript = transcript }
             if exited {
                 self.isTerminalRunning = false
                 self.terminalExitStatus = exitCode
@@ -2012,6 +2080,7 @@ public final class MoteClientSession: ObservableObject {
     }
 
     private func resumeFeedback(migrating: Bool = false) {
+        updateClipboardSubscription()
         clearNetworkReadings()
         if migrating { videoWatch.migrated(at: MediaTelemetry.now()) }
         media.reset()
@@ -2069,6 +2138,13 @@ public final class MoteClientSession: ObservableObject {
         needsIDR = false
     }
 
+    private func pauseForVideo() {
+        videoStalled = true
+        invalidateInput()
+        invalidateMenus()
+        needsIDR = true
+    }
+
     private func startStatsAndClipboardLoop() {
         statsTask?.cancel()
         statsTask = Task { [weak self] in
@@ -2094,10 +2170,7 @@ public final class MoteClientSession: ObservableObject {
                     switch self.videoWatch.poll(at: MediaTelemetry.now(), rttMS: self.rttMs) {
                     case .idle: break
                     case .requestFrame:
-                        self.videoStalled = true
-                        self.invalidateInput()
-                        self.invalidateMenus()
-                        self.needsIDR = true
+                        self.pauseForVideo()
                     case .reconnect:
                         self.handleDisconnected(reason: L10n.t("画面未更新，正在重连", "Video stopped updating"), timedOut: true)
                         return
@@ -2143,63 +2216,6 @@ public final class MoteClientSession: ObservableObject {
                 }
             }
         }
-    }
-
-    /// Strips VT100/ANSI CSI & OSC escape codes cleanly so native SwiftUI SF Mono terminal stays crisp.
-    private static func stripAnsiSequences(_ input: String) -> String {
-        var out = ""
-        out.reserveCapacity(input.count)
-        let chars = Array(input.unicodeScalars)
-        var i = 0
-        while i < chars.count {
-            let c = chars[i]
-            if c.value == 0x1B { // ESC
-                if i + 1 < chars.count {
-                    let next = chars[i + 1]
-                    if next == "[" { // CSI sequence: ESC [ ... final_byte(0x40..0x7E)
-                        i += 2
-                        while i < chars.count && !(chars[i].value >= 0x40 && chars[i].value <= 0x7E) {
-                            i += 1
-                        }
-                        i += 1
-                        continue
-                    } else if next == "]" { // OSC sequence: ESC ] ... (BEL or ESC \)
-                        i += 2
-                        while i < chars.count {
-                            if chars[i].value == 0x07 { i += 1; break }
-                            if chars[i].value == 0x1B && i + 1 < chars.count && chars[i + 1] == "\\" {
-                                i += 2; break
-                            }
-                            i += 1
-                        }
-                        continue
-                    } else {
-                        i += 2
-                        continue
-                    }
-                }
-                i += 1
-                continue
-            } else if c.value == 0x0D { // CR
-                // Preserve clean newlines; ignore bare CR before LF
-                if i + 1 < chars.count && chars[i + 1].value == 0x0A {
-                    i += 1
-                    continue
-                }
-                i += 1
-                continue
-            } else if c.value == 0x08 { // Backspace
-                if !out.isEmpty { out.removeLast() }
-                i += 1
-                continue
-            } else if c.value == 0x07 { // BEL
-                i += 1
-                continue
-            }
-            out.unicodeScalars.append(c)
-            i += 1
-        }
-        return out
     }
 
     private static func fnv1a64(_ data: Data) -> UInt64 {

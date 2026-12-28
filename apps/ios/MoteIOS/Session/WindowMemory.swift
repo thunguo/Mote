@@ -42,6 +42,16 @@ struct WindowMemory {
             return matches.count == 1 ? matches.first : nil
         }
 
+        fileprivate func uniqueParent(in panes: [Self]) -> Int? {
+            guard let parent else { return nil }
+            let candidates = panes.indices.filter { i in
+                let p = panes[i]
+                return p.parent == nil && p.role == parent
+                    && p.bounds.insetBy(dx: -0.001, dy: -0.001).contains(bounds)
+            }
+            return candidates.count == 1 ? candidates.first : nil
+        }
+
         // A side inspector can change one horizontal edge. Require the other three
         // edges to stay put so a newly inserted column or stacked pane cannot steal focus.
         fileprivate func matchesResized(_ other: Self) -> Bool {
@@ -195,9 +205,10 @@ struct WindowMemory {
         lastRegion[window]?.uniqueIndex(in: panes)
     }
 
-    /// The caller checks for an uninterrupted whole-window stream. Rebase the
-    /// existing visit, including its ancestors, without pushing a navigation
-    /// step or confirming the new view before it is presented.
+    /// The caller checks for an uninterrupted whole-window stream or
+    /// the close of a confirmed inspector. Rebase the existing visit
+    /// and its ancestors without pushing a navigation step or confirming
+    /// the new view before it is presented.
     mutating func reflow(_ window: Window, active: Int, from old: [Pane], to new: [Pane]) -> Int? {
         guard recent.first == window, old.indices.contains(active),
               selected[window]?.matches(old[active]) == true, pendingBack == nil,
@@ -208,17 +219,9 @@ struct WindowMemory {
             mapped[i] = j
         }
         // A child must still be contained by its own uniquely matched parent.
-        func parent(of child: Pane, in panes: [Pane]) -> Int? {
-            let indices = panes.indices.filter {
-                let candidate = panes[$0]
-                return candidate.parent == nil && candidate.role == child.parent
-                    && candidate.bounds.insetBy(dx: -0.001, dy: -0.001).contains(child.bounds)
-            }
-            return indices.count == 1 ? indices.first : nil
-        }
         for i in old.indices where old[i].parent != nil {
-            guard let j = mapped[i], let a = parent(of: old[i], in: old),
-                  let b = parent(of: new[j], in: new), mapped[a] == b else {
+            guard let j = mapped[i], let a = old[i].uniqueParent(in: old),
+                  let b = new[j].uniqueParent(in: new), mapped[a] == b else {
                 mapped[i] = nil
                 continue
             }
@@ -242,14 +245,68 @@ struct WindowMemory {
         return saved.uniqueIndex(in: panes)
     }
 
+    /// One temporary excursion, scoped to a confirmed document. A dedicated
+    /// detail capture can change the stream ID without changing the visit.
+    struct InspectorVisit {
+        let origin: Viewport
+        let inspector: Pane
+        fileprivate let parent: Pane?
+
+        func isValid(in panes: [Pane]) -> Bool {
+            guard !panes.contains(where: { $0.custom }),
+                  let i = WindowMemory.returnIndex(for: origin.pane, in: panes) else { return false }
+            let inspectors = panes.filter { $0.role == "inspector" }
+            guard inspectors.isEmpty || (inspectors.count == 1 && inspector.matches(inspectors[0])) else { return false }
+            guard let parent else { return panes[i].parent == nil }
+            guard let owner = panes[i].uniqueParent(in: panes) else { return false }
+            return WindowMemory.returnIndex(for: parent, in: panes) == owner
+        }
+    }
+
+    func inspectorVisit(from current: Viewport, origin: Viewport?, to index: Int, in panes: [Pane]) -> InspectorVisit? {
+        let source = origin ?? current
+        guard source.window == current.window, recent.first == current.window,
+              pendingBack == nil, backPath.last == current, selected[current.window] == current.pane,
+              panes.indices.contains(index), panes[index].role == "inspector", panes[index].parent == nil,
+              !source.pane.bounds.isEmpty, !panes[index].bounds.isEmpty,
+              ["main", "sidebar", "nav_rail", "rail_drawer"].contains(source.pane.parent ?? source.pane.role),
+              source.pane.parent == nil || ["sub_top", "sub_bottom"].contains(source.pane.role),
+              let i = Self.returnIndex(for: source.pane, in: panes) else { return nil }
+        // An automatic sidebar → document → inspector path keeps the initial
+        // sidebar. A manual selection always uses the last confirmed pane.
+        let shown = Viewport(window: current.window, pane: panes[i])
+        guard backPath.suffix(2).contains(shown) else { return nil }
+        let visit = InspectorVisit(origin: shown, inspector: panes[index],
+                                   parent: shown.pane.uniqueParent(in: panes).map { panes[$0] })
+        return visit.isValid(in: panes) ? visit : nil
+    }
+
+    mutating func closeInspector(_ visit: InspectorVisit, in window: Window, from old: [Pane], to next: [Pane]) -> Int? {
+        guard visit.origin.window == window, recent.first == window, pendingBack == nil,
+              let shown = backPath.last, shown.window == window, selected[window] == shown.pane,
+              shown.pane.matches(visit.inspector), let inspector = shown.pane.uniqueIndex(in: old),
+              !next.contains(where: { $0.role == "inspector" }),
+              visit.isValid(in: old), visit.isValid(in: next),
+              let i = Self.returnIndex(for: visit.origin.pane, in: old),
+              let j = Self.returnIndex(for: visit.origin.pane, in: next),
+              Self.returnIndex(for: next[j], in: old) == i else { return nil }
+        if let parent = visit.parent {
+            guard let a = Self.returnIndex(for: parent, in: old), let b = Self.returnIndex(for: parent, in: next),
+                  Self.returnIndex(for: next[b], in: old) == a else { return nil }
+        }
+        // HD can replace the inspector stream with the host's fallback column.
+        // Rebase ancestors as well as the source before committing Back.
+        _ = reflow(window, active: inspector, from: old, to: next)
+        return prepareReturn(from: visit.origin, in: next)
+    }
+
     /// Only a recent inspector return may relax the horizontal match. Normal
     /// window switches and reconnects keep the stricter restore rules above.
     static func returnIndex(for saved: Pane, in panes: [Pane]) -> Int? {
         guard saved != .whole, saved != .entire else { return nil }
-        let matches = panes.indices.filter { saved.matches(panes[$0]) }
-        if !matches.isEmpty { return matches.count == 1 ? matches.first : nil }
-        let resized = panes.indices.filter { saved.matchesResized(panes[$0]) }
-        return resized.count == 1 ? resized.first : nil
+        // An exact match alongside another plausible resized match is ambiguous.
+        let matches = panes.indices.filter { saved.matches(panes[$0]) || saved.matchesResized(panes[$0]) }
+        return matches.count == 1 ? matches.first : nil
     }
 
     /// The caller checks that this is still the active window. Preserve the

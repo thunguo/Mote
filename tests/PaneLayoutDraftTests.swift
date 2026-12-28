@@ -16,6 +16,21 @@ struct PaneLayoutDraftTests {
             }
         }
 
+        var narrow = PaneLayoutDraft(columns: [.init(end: 0.1), .init(end: 0.2), .init(end: 1)],
+                                     preferred: 2, selected: 1)
+        narrow.select(0)
+        narrow.toggleRows()
+        narrow.moveRow(0, to: 0.51)
+        narrow.moveEdge(0, to: 0.11)
+        precondition(narrow.preferred == 2 && narrow.selected == 0)
+        narrow.makeDefault(1)
+        precondition(narrow.preferred == 1 && narrow.selected == 0 && narrow.columns[0].split == 0.51)
+        narrow.makeDefault(-1)
+        narrow.select(9)
+        precondition(narrow.preferred == 1 && narrow.selected == 0)
+        narrow.merge(left: false)
+        precondition(narrow.preferred == 0 && narrow.selected == 0)
+        validate(narrow)
         let upper = PaneLayoutDraft.rowFraction(bottomY: 0.55, contentTop: 0.1)
         precondition(abs(upper - 0.5) < 0.00001)
         precondition(PaneLayoutDraft.rowFraction(bottomY: 0.1, contentTop: 1) == 0)

@@ -15,6 +15,11 @@ run_test() {
   "$out/$name"
 }
 
+run_test CurtainFeedbackTests "$ios/Session/CurtainFeedback.swift"
+run_test CurtainTests "$mac/VirtualDisplay/PortraitVirtualDisplay.swift"
+run_test ClipboardSubscriptionTests "$mac/HostCore/ClipboardSubscription.swift"
+run_test ClipboardPreferencesTests "$ios/Session/ClipboardPreferences.swift"
+run_test TerminalTranscriptTests "$ios/Session/TerminalTranscript.swift"
 run_test CanvasGestureTests "$ios/Views/CanvasGestures.swift"
 run_test DirectInputTests "$ios/Views/DirectTextEdit.swift" "$mac/SemanticEngine/InputInjector.swift"
 run_test PaneFlowTests "$ios/Session/PaneFollow.swift" "$ios/Session/WindowMemory.swift"

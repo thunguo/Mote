@@ -49,3 +49,46 @@ struct InteractionContext {
         return id != 0 && (popupAction ? id == popup : popup == 0 && id == menu)
     }
 }
+
+/// The layout pass sees the same whole window independently of the video
+/// pipeline. A still frame is normal. Require a change between two probes
+/// and a further grace interval without any encoder output before acting.
+struct SourceProgress {
+    enum Decision { case wait, restart, stop }
+    private var previous: (stream: UInt64, count: UInt64, token: Int)?
+    private var changedSince: TimeInterval?
+    private var lastRestart: TimeInterval?
+    private var hold: (stream: UInt64, encoded: UInt64)?
+
+    /// A visual change without encoder progress is evidence to pause input.
+    /// Static documents and a new encoder/stream must never inherit the hold.
+    func blocks(stream: UInt64, encoded: UInt64) -> Bool {
+        guard let hold else { return false }
+        return hold.stream == stream && hold.encoded == encoded
+    }
+
+
+    mutating func observe(stream: UInt64, encoded: UInt64, token: Int, now: TimeInterval) -> Decision {
+        let old = previous
+        previous = (stream, encoded, token)
+        guard let old, old.stream == stream, old.count == encoded, stream != 0 else {
+            changedSince = nil
+            hold = nil
+            return .wait
+        }
+        if old.token != token && changedSince == nil {
+            hold = (stream, encoded)
+            changedSince = now
+        }
+        guard let changedSince, now - changedSince >= 0.8 else { return .wait }
+        self.changedSince = nil
+        if let lastRestart, now - lastRestart < 20 { return .stop }
+        return .restart
+    }
+
+    mutating func restarting(at now: TimeInterval) {
+        previous = nil
+        changedSince = nil
+        lastRestart = now
+    }
+}

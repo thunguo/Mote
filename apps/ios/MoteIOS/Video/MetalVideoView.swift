@@ -36,6 +36,8 @@ public final class MetalVideoRenderer: @unchecked Sendable {
     private var latestPixelBuffer: CVPixelBuffer?
     private var latestTimestampUs: UInt64 = 0
     private var presentation = VideoPresentation()
+    private var submittedPixels = CGSize.zero
+    private var displayedPixels = CGSize.zero
     private var submittedTransform: VideoTransform?
     private var drawRevision: UInt64 = 0
     private var lastReportedSize: CGSize = .zero
@@ -43,12 +45,13 @@ public final class MetalVideoRenderer: @unchecked Sendable {
 
     /// A pan, pinch or fit can redraw a static buffer without a new video
     /// timestamp. Only accept the transform that has reached the main drawable.
-    func shows(_ rect: CGRect, stream: UInt64, region: VideoRegion, revision: UInt64) -> Bool {
+    func shows(_ rect: CGRect, stream: UInt64, region: VideoRegion, revision: UInt64,
+               pixels: CGSize) -> Bool {
         let expected = VideoTransform(rect, region: region, revision: revision)
         return lock.withLock {
             guard let view = displayedView, presentation.minimumCapture == stream,
                   view.capture >= stream else { return false }
-            return view.transform == expected
+            return view.transform == expected && displayedPixels == pixels
         }
     }
     private var sizeHandler: (@Sendable (CGSize) -> Void)?
@@ -229,6 +232,7 @@ public final class MetalVideoRenderer: @unchecked Sendable {
         retry: (@MainActor @Sendable (UInt64) -> Void)? = nil,
         wake: @escaping @MainActor @Sendable () -> Void
     ) -> DrawResult {
+        let pixels = layer.drawableSize
         lock.lock()
         let version = presentation.version
         guard let pb = latestPixelBuffer, version != drawn, presentation.canDraw(latestTimestampUs) else {
@@ -240,7 +244,8 @@ public final class MetalVideoRenderer: @unchecked Sendable {
         let timestampUs = latestTimestampUs
         // A pinch can discard several intermediate drawables on the same
         // static frame. Preserve a separate redraw budget for its final pose.
-        if reportsPresentation, submittedTransform != transform {
+        if reportsPresentation, submittedTransform != transform || submittedPixels != pixels {
+            submittedPixels = pixels
             submittedTransform = transform
             drawRevision &+= 1
         }
@@ -251,6 +256,8 @@ public final class MetalVideoRenderer: @unchecked Sendable {
 
         guard let cache = textureCache,
               let drawable = layer.nextDrawable(),
+              CGFloat(drawable.texture.width) == pixels.width,
+              CGFloat(drawable.texture.height) == pixels.height,
               let cmdBuffer = commandQueue.makeCommandBuffer() else {
             return .retry
         }
@@ -312,6 +319,7 @@ public final class MetalVideoRenderer: @unchecked Sendable {
                 }
                 let changed = self.displayedView?.transform.revision != transform.revision
                 self.displayedView = (timestampUs, time, transform)
+                self.displayedPixels = pixels
                 let fresh = self.presentation.didPresent(version, time: time)
                 let handler = fresh || changed ? self.presentedHandler : nil
                 self.lock.unlock()
@@ -329,6 +337,9 @@ public final class MetalVideoUIView: UIView {
     // The canvas and loupe sample the same decoded frame through independent viewports.
     fileprivate var viewport = VideoTransform(visible: SIMD4<Float>(0, 0, 1, 1)) {
         didSet { if oldValue != viewport { invalidateFrame() } }
+    }
+    fileprivate var requestedSize: CGSize? {
+        didSet { if requestedSize != oldValue { invalidateFrame() } }
     }
     fileprivate var reportsPresentation = true
     private var drawnVersion: UInt64?
@@ -393,6 +404,12 @@ public final class MetalVideoUIView: UIView {
             metalLayer.contentsScale = scale
             metalLayer.drawableSize = size
             invalidateFrame()
+            // A resize can arrive after this refresh's display-link callback.
+            // Draw once in layout so a newly exposed area need not wait an
+            // extra refresh. The presentation callback still gates all taps.
+            if reportsPresentation, window != nil, size.width > 1, size.height > 1 {
+                onTick()
+            }
         }
     }
 
@@ -420,6 +437,15 @@ public final class MetalVideoUIView: UIView {
         guard !isBackgrounded, let renderer else {
             displayLink?.isPaused = true
             return
+        }
+        // SwiftUI may update the crop before layoutSubviews (or the other
+        // way around). Never acknowledge a new pane rendered at the old size.
+        if let requestedSize {
+            guard let pixels = WindowViewport.pixels(requestedSize, scale: metalLayer.contentsScale),
+                  pixels == canvasSize, pixels == metalLayer.drawableSize else {
+                displayLink?.isPaused = true
+                return
+            }
         }
         let requestedView = viewport
         let result = renderer.render(
@@ -449,13 +475,15 @@ public struct MetalVideoCanvas: UIViewRepresentable {
 
     private let region: VideoRegion
     private let revision: UInt64
+    private let canvas: CGSize?
 
     public init(renderer: MetalVideoRenderer?, visibleRect: CGRect, reportsPresentation: Bool = true) {
         self.init(renderer: renderer, visibleRect: visibleRect, region: .full, revision: 0, reportsPresentation: reportsPresentation)
     }
 
     init(renderer: MetalVideoRenderer?, visibleRect: CGRect, region: VideoRegion, revision: UInt64,
-         reportsPresentation: Bool = true) {
+         canvas: CGSize? = nil, reportsPresentation: Bool = true) {
+        self.canvas = canvas
         self.region = region
         self.revision = revision
         self.renderer = renderer
@@ -470,6 +498,7 @@ public struct MetalVideoCanvas: UIViewRepresentable {
     public func updateUIView(_ uiView: MetalVideoUIView, context: Context) {
         uiView.renderer = renderer
         uiView.reportsPresentation = reportsPresentation
+        uiView.requestedSize = canvas
         uiView.viewport = VideoTransform(visibleRect, region: region, revision: revision)
     }
 }

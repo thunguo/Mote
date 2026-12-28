@@ -178,7 +178,8 @@ public final class WindowDecomposer: @unchecked Sendable {
         previousStrategy: String,
         topBarHeight: CGFloat,
         scrollCuts: [CGFloat] = [],
-        scrollUpperPane: CGRect? = nil
+        scrollUpperPane: CGRect? = nil,
+        onVisualSample: (@Sendable (Int) -> Void)? = nil
     ) async -> (regions: [DecomposedRegion], railActions: [DecomposedRailAction], usedScrollCuts: Bool) {
         let report = await decomposeWindowHybrid(
             windowID: windowID,
@@ -188,7 +189,7 @@ public final class WindowDecomposer: @unchecked Sendable {
             title: title,
             windowFrame: windowFrame,
             scrollCuts: scrollCuts,
-            scrollUpperPane: scrollUpperPane
+            scrollUpperPane: scrollUpperPane, onVisualSample: onVisualSample
         )
         let panes = report.regions.filter { $0.role != .inputArea && $0.role != .topBar }
         if !panes.isEmpty {
@@ -222,7 +223,8 @@ public final class WindowDecomposer: @unchecked Sendable {
         windowFrame: CGRect,
         scrollCuts: [CGFloat] = [],
         scrollUpperPane: CGRect? = nil,
-        deferSingleWindowVision: Bool = false
+        deferSingleWindowVision: Bool = false,
+        onVisualSample: (@Sendable (Int) -> Void)? = nil
     ) async -> DecomposedWindowReport {
         let t0 = CFAbsoluteTimeGetCurrent()
         let axTrusted = AXIsProcessTrusted()
@@ -257,7 +259,8 @@ public final class WindowDecomposer: @unchecked Sendable {
             topBarHeight: base.topBarHeight,
             enableTextGuard: true,
             scrollCuts: needVisualCols ? scrollCuts : [],
-            hasStructuralSplits: !axCuts.isEmpty || scrollUpperPane != nil
+            hasStructuralSplits: !axCuts.isEmpty || scrollUpperPane != nil,
+            onVisualSample: onVisualSample
         )
 
         guard !Task.isCancelled else { return base }

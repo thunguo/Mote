@@ -13,9 +13,11 @@ public struct CarvedAppView: View {
 
     @State private var showControls = false
     @State private var diagnosticsAfterControls = false
+    @State private var cameraOwner: WindowMemory.Viewport?
     @State private var cameraCenter: CGPoint = CGPoint(x: 0.5, y: 0.5)
     @State private var showPaneMap = false
     @State private var offerDetail = false
+    @State private var touchingCanvas = false
     @State private var showDiagnostics = false
     @State private var showWaitIndicator = false
     @State private var waitingForVideo = false
@@ -24,11 +26,13 @@ public struct CarvedAppView: View {
     @State private var zoomBeforeOverview: WindowMemory.Camera?
     @State private var cameraBeforeInput: (center: CGPoint, zoom: CGFloat)?
     @State private var inputCanvas: CGSize?
+    @State private var expandedCanvas: CGSize?
     @State private var manualCameraDuringInput = false
     @State private var precisionPointerNorm: CGPoint? = nil
     @State private var ripples: [CarvedTouchRipple] = []
 
     @Environment(\.accessibilityReduceMotion) private var reduceGestureMotion
+    @Environment(\.displayScale) private var displayScale
     @Environment(\.scenePhase) private var scenePhase
     @State private var gestureGeneration = 0
     @State private var edgeBackOffset: CGFloat = 0
@@ -55,6 +59,10 @@ public struct CarvedAppView: View {
         return false
     }
 
+    private var inputPaused: Bool {
+        isReconnecting || session.videoStalled || session.verifyingRoute
+    }
+
     private var coverage: CGRect {
         if let rect = session.layoutMeta?.geometry?.coverage {
             let video = CGRect(x: CGFloat(rect.x), y: CGFloat(rect.y), width: CGFloat(rect.width), height: CGFloat(rect.height))
@@ -67,7 +75,8 @@ public struct CarvedAppView: View {
     }
 
     private var detailCandidate: UInt64? {
-        guard !showPaneMap, session.canSendCanvasInput, !session.isInputBarPresented, inputCanvas == nil,
+        guard !touchingCanvas, scroll == nil, inertiaTask == nil, backTask == nil,
+              !showPaneMap, session.canSendCanvasInput, !session.isInputBarPresented, inputCanvas == nil,
               scenePhase == .active, let meta = session.layoutMeta, !meta.popupView, session.actionMenu == nil,
               meta.activeMode == WindowMemory.entireWindow, meta.panes.indices.contains(session.activePaneIndex)
         else { return nil }
@@ -81,7 +90,12 @@ public struct CarvedAppView: View {
     private var sourceAspect: CGFloat { coverage.width / max(1, coverage.height) }
 
     private func projection(_ frame: CGRect) -> WindowViewport {
-        WindowViewport(coverage: coverage, canvas: frame, center: cameraCenter, zoom: cameraZoom)
+        // onChange runs after the first body for a restored window. Do not
+        // submit the outgoing camera with the new pane's revision.
+        let camera = cameraOwner == session.activeViewport
+            ? WindowMemory.Camera(center: cameraCenter, zoom: cameraZoom)
+            : session.restoredCamera()
+        return WindowViewport(coverage: coverage, canvas: frame, center: camera.center, zoom: camera.zoom)
     }
 
     private func visibleRect(for size: CGSize) -> CGRect {
@@ -173,10 +187,12 @@ public struct CarvedAppView: View {
                 ZStack {
                     MoteUI.canvas
                     MetalVideoCanvas(renderer: session.renderer, visibleRect: vis,
-                                     region: session.videoRegion, revision: session.viewRevision)
+                                     region: session.videoRegion, revision: session.viewRevision, canvas: size)
                         .frame(width: size.width, height: size.height)
 
-                    CanvasGestures(stopMomentum: stopMomentum) { event in
+                    CanvasGestures(stopMomentum: stopMomentum, touching: { touchingCanvas = $0 },
+                                   target: { bounds in canvasTarget(size, bounds: bounds) },
+                                   earlyTouch: { session.explainEarlyTouch() }) { event in
                         handleGesture(event, in: size)
                     }
                     .id(gestureGeneration)
@@ -186,6 +202,8 @@ public struct CarvedAppView: View {
                         isNativeRailPresented = false
                     }
                     .onChange(of: session.viewRevision) { cancelCanvasGestures() }
+                    .onChange(of: size) { cancelCanvasGestures() }
+                    .onChange(of: session.isInputBarPresented) { cancelCanvasGestures() }
                     .onChange(of: session.activeWindowID) { cancelCanvasGestures() }
                     .onChange(of: isReconnecting) { cancelCanvasGestures() }
                     .onChange(of: session.videoStalled) { cancelCanvasGestures() }
@@ -307,13 +325,27 @@ public struct CarvedAppView: View {
                         cameraCenter = center
                     }
                 }
-                .onChange(of: geo.size) { _, newSize in
+                .onChange(of: geo.size, initial: true) { _, newSize in
                     if session.isInputBarPresented {
                         inputCanvas = newSize
                         frameInput(in: newSize)
-                    } else if let inputCanvas, newSize.width != inputCanvas.width {
-                        finishKeyboardDismissal()
+                    } else if let inputCanvas {
+                        if newSize.width != inputCanvas.width { finishKeyboardDismissal() }
+                    } else {
+                        expandedCanvas = newSize
                     }
+                }
+                // UIKit advertises the final bounds before the keyboard has
+                // physically left. Ignore transient geometry, then let Metal
+                // prepare the expanded frame while dismissal is still in flight.
+                .task(id: !session.isInputBarPresented && inputCanvas.map {
+                    KeyboardCanvas.restored(available: geo.size, before: expandedCanvas, typing: $0)
+                } == true) {
+                    guard !session.isInputBarPresented, let inputCanvas,
+                          KeyboardCanvas.restored(available: geo.size, before: expandedCanvas, typing: inputCanvas)
+                    else { return }
+                    try? await Task.sleep(for: .milliseconds(160))
+                    if !Task.isCancelled { finishKeyboardDismissal() }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
                     finishKeyboardDismissal()
@@ -335,8 +367,13 @@ public struct CarvedAppView: View {
                     // delays keyboard dismissal and leaves an intermediate
                     // canvas size while the display catches up.
                     .transition(.identity)
-            } else if let meta = session.layoutMeta, !meta.popupView, hasRegions(meta), !openingWindow {
+            } else if let meta = session.layoutMeta, !meta.popupView, hasRegions(meta) {
+                // Reserve both rows before the first draw, including a saved
+                // sub-pane. Revealing the ribbon must not resize the canvas.
                 columnSwitcherRows(meta: meta)
+                    .opacity(openingWindow ? 0 : 1)
+                    .allowsHitTesting(!openingWindow)
+                    .accessibilityHidden(openingWindow)
             }
         }
         .background(MoteUI.surface.ignoresSafeArea())
@@ -350,10 +387,9 @@ public struct CarvedAppView: View {
             manualCameraDuringInput = false
             zoomBeforeOverview = nil
             let camera = session.restoredCamera()
-            withAnimation(reduceGestureMotion ? nil : .easeOut(duration: 0.18)) {
-                cameraZoom = camera.zoom
-                cameraCenter = camera.center
-            }
+            cameraOwner = session.activeViewport
+            cameraZoom = camera.zoom
+            cameraCenter = camera.center
         }
         .task(id: detailCandidate) {
             offerDetail = false
@@ -370,7 +406,7 @@ public struct CarvedAppView: View {
                 PaneNavigator(layout: meta, selected: session.activePaneIndex) { index in
                     showPaneMap = false
                     guard session.layoutMeta == meta, session.canNavigatePanes else { return }
-                    if index == meta.overviewIndex { session.showOverview() }
+                    if index == meta.overviewIndex { fitOverview(meta) }
                     else { session.selectPane(index) }
                 }
             }
@@ -404,15 +440,19 @@ public struct CarvedAppView: View {
 
     private func finishKeyboardDismissal() {
         guard !session.isInputBarPresented, inputCanvas != nil else { return }
-        inputCanvas = nil
-        if let original = cameraBeforeInput, !manualCameraDuringInput {
-            cameraCenter = original.center
-            cameraZoom = original.zoom
-        } else if manualCameraDuringInput, session.canSendCanvasInput {
-            session.rememberCamera(center: cameraCenter, zoom: cameraZoom)
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            inputCanvas = nil
+            if let original = cameraBeforeInput, !manualCameraDuringInput {
+                cameraCenter = original.center
+                cameraZoom = original.zoom
+            } else if manualCameraDuringInput, session.canSendCanvasInput {
+                session.rememberCamera(center: cameraCenter, zoom: cameraZoom)
+            }
+            cameraBeforeInput = nil
+            manualCameraDuringInput = false
         }
-        cameraBeforeInput = nil
-        manualCameraDuringInput = false
     }
 
     private func frameInput(in size: CGSize) {
@@ -428,12 +468,12 @@ public struct CarvedAppView: View {
     }
 
     private var backTitle: String {
-        guard let meta = session.layoutMeta, let index = session.backPane else { return L10n.tabApps }
+        guard !inputPaused, let meta = session.layoutMeta, let index = session.backPane else { return L10n.tabApps }
         if index == meta.overviewIndex {
             return meta.geometry == nil ? L10n.t("内容区", "Content") : L10n.fullPane
         }
         guard meta.panes.indices.contains(index) else { return L10n.tabApps }
-        return L10n.localizePaneLabel(meta.panes[index].label)
+        return meta.paneName(index, includingParent: true)
     }
 
     private var documentTitle: String {
@@ -454,7 +494,9 @@ public struct CarvedAppView: View {
         HStack(spacing: 3) {
             Button {
                 cancelCanvasGestures()
-                if !session.goBackInWindow() {
+                // Paused video cannot honor a remote pane change. Back still
+                // leaves locally, subject to the normal composition guard.
+                if inputPaused || !session.goBackInWindow() {
                     MoteHaptics.soft()
                     session.leaveCarvedWindow()
                 }
@@ -557,7 +599,7 @@ public struct CarvedAppView: View {
     private func fitCurrentView() {
         cancelCanvasGestures()
         MoteHaptics.soft()
-        if !session.isInputBarPresented && session.activePaneIndex == session.layoutMeta?.overviewIndex {
+        if !session.isInputBarPresented && cameraZoom > 1 && session.activePaneIndex == session.layoutMeta?.overviewIndex {
             zoomBeforeOverview = .init(center: cameraCenter, zoom: cameraZoom)
         }
         manualCameraDuringInput = session.isInputBarPresented || inputCanvas != nil
@@ -576,19 +618,30 @@ public struct CarvedAppView: View {
             .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
+    /// Explicit full window always fits, whether invoked from the ribbon,
+    /// single-pane header or map. Returning to a previous view is separate.
+    private func fitOverview(_ meta: FfiWindowLayoutMetaState) {
+        guard !inputPaused, session.layoutMeta == meta, session.canNavigatePanes,
+              session.allowLeavingInput() else { return }
+        if session.activePaneIndex == meta.overviewIndex && !session.awaitingPaneRestore {
+            fitCurrentView()
+        } else {
+            cancelCanvasGestures()
+            session.showOverview()
+        }
+    }
+
     private func overviewButton(_ meta: FfiWindowLayoutMetaState, compact: Bool) -> some View {
         let selected = session.activePaneIndex == meta.overviewIndex
-        let fitted = selected && cameraZoom <= 1
-        let previous = session.previousRegion
-        let canReturn = fitted && (zoomBeforeOverview != nil || previous != nil)
         let title = meta.geometry != nil ? L10n.fullPane : L10n.t("内容区", "Content")
-        return Button {
+        let previous = session.previousRegion
+        let canReturn = selected && cameraZoom <= 1 && (zoomBeforeOverview != nil || previous != nil)
+        let returnTitle = L10n.t("返回视野", "Previous View")
+        func restoreView() {
+            guard canReturn, session.canNavigatePanes, !inputPaused,
+                  session.layoutMeta == meta, session.allowLeavingInput() else { return }
             cancelCanvasGestures()
-            if !selected {
-                session.showOverview()
-            } else if !fitted {
-                fitCurrentView()
-            } else if let camera = zoomBeforeOverview {
+            if let camera = zoomBeforeOverview {
                 zoomBeforeOverview = nil
                 manualCameraDuringInput = session.isInputBarPresented || inputCanvas != nil
                 cameraCenter = camera.center
@@ -597,31 +650,36 @@ public struct CarvedAppView: View {
             } else if let previous {
                 session.selectPane(previous)
             }
-        } label: {
+        }
+        return Button { fitOverview(meta) } label: {
             if compact {
-                headerIcon(canReturn ? "arrow.uturn.backward" : "macwindow")
+                headerIcon("macwindow")
                     .foregroundStyle(selected ? MoteUI.blue : MoteUI.ink)
             } else {
                 paneTitle(title, selected: selected)
             }
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(canReturn ? L10n.t("返回视野", "Previous View") : title)
+        .accessibilityLabel(title)
         .accessibilityAddTraits(selected ? .isSelected : [])
-        .disabled(!session.canNavigatePanes || (fitted && !canReturn))
+        .contextMenu {
+            if canReturn { Button(returnTitle, systemImage: "arrow.uturn.backward", action: restoreView) }
+        }
+        .accessibilityActions {
+            if canReturn { Button(returnTitle, action: restoreView) }
+        }
+        .disabled(!session.canNavigatePanes || inputPaused)
     }
 
     private func columnSwitcherRows(meta: FfiWindowLayoutMetaState) -> some View {
         let panes = meta.panes
-        let columns = panes.indices.filter { panes[$0].parentIndex == -1 && panes[$0].role != "rail_drawer" }
-            .sorted { panes[$0].boundsNorm.x < panes[$1].boundsNorm.x }
+        let columns = meta.columnIndices
         let drawer = panes.firstIndex { $0.role == "rail_drawer" }
         let rail = meta.railActions.contains { $0.group == "rail" }
         let tabs = meta.railActions.filter { $0.group == "tab" }
         let active = session.activePaneIndex
-        let parent = panes.indices.contains(active) ? Int(panes[active].parentIndex) : -1
-        let top = panes.indices.contains(parent) ? parent : active
-        let children = panes.indices.filter { Int(panes[$0].parentIndex) == top }
+        let top = meta.parentColumn(active)
+        let children = meta.children(of: top)
 
         return VStack(spacing: 0) {
             GeometryReader { geo in
@@ -652,7 +710,7 @@ public struct CarvedAppView: View {
                                 }
                                 ForEach(columns, id: \.self) { index in
                                     Button { session.selectPane(index) } label: {
-                                        paneTitle(L10n.localizePaneLabel(panes[index].label), selected: top == index)
+                                        paneTitle(meta.paneName(index), selected: top == index)
                                     }
                                     .frame(width: width).id(index)
                                 }
@@ -683,9 +741,10 @@ public struct CarvedAppView: View {
                             }
                             ForEach(children, id: \.self) { index in
                                 Button { session.selectPane(index) } label: {
-                                    paneTitle(L10n.localizePaneLabel(panes[index].label), selected: index == active)
+                                    paneTitle(meta.paneName(index), selected: index == active)
                                         .frame(minWidth: 76)
                                 }
+                                .accessibilityLabel(meta.paneName(index, includingParent: true))
                             }
                         }
                         if tabs.count >= 2 {
@@ -797,6 +856,7 @@ public struct CarvedAppView: View {
     // MARK: - Canvas gestures
 
     private func cancelCanvasGestures() {
+        touchingCanvas = false
         gestureGeneration &+= 1
         backTask?.cancel()
         backTask = nil
@@ -806,13 +866,25 @@ public struct CarvedAppView: View {
         ripples.removeAll()
     }
 
+    private func canvasTarget(_ size: CGSize, bounds: CGSize? = nil) -> CanvasTarget? {
+        guard session.canSendCanvasInput, session.actionMenu == nil, scenePhase == .active,
+              backTask == nil, session.isInputBarPresented || inputCanvas == nil,
+              let meta = session.layoutMeta, let pixels = WindowViewport.pixels(size, scale: displayScale),
+              WindowViewport.pixels(bounds ?? size, scale: displayScale) == pixels else { return nil }
+        let view = projection(CGRect(origin: .zero, size: size))
+        guard session.renderer?.shows(view.visible, stream: meta.streamID, region: session.videoRegion,
+                                      revision: session.viewRevision, pixels: pixels) == true else { return nil }
+        return CanvasTarget(window: meta.windowID, pane: session.activePaneIndex, stream: meta.streamID,
+                            revision: session.viewRevision, generation: gestureGeneration,
+                            editing: session.isInputBarPresented, pixels: pixels, coverage: view.coverage,
+                            visible: view.visible)
+    }
+
     private func handleGesture(_ event: CanvasGestures.Event, in size: CGSize) {
         let frame = CGRect(origin: .zero, size: size)
         switch event {
         case .tap, .hover, .scroll:
-            guard session.canSendCanvasInput, let meta = session.layoutMeta,
-                  session.renderer?.shows(visibleRect(for: size), stream: meta.streamID,
-                                           region: session.videoRegion, revision: session.viewRevision) == true else {
+            guard canvasTarget(size) != nil else {
                 if case .tap = event { session.explainEarlyTouch() }
                 precisionPointerNorm = nil
                 stopMomentum()
@@ -938,17 +1010,17 @@ public struct CarvedAppView: View {
     }
 
     private func launchScrollInertia(_ momentum: CanvasMomentum, in size: CGSize) {
-        guard let target = scroll else { return }
+        guard let target = scroll, let owner = canvasTarget(size) else {
+            stopMomentum()
+            return
+        }
         let start = ProcessInfo.processInfo.systemUptime
         inertiaTask = Task { @MainActor in
             var motion = momentum
             while true {
                 try? await Task.sleep(for: .milliseconds(16))
                 guard !Task.isCancelled, scroll === target else { return }
-                guard session.canSendCanvasInput, target.window == session.activeWindowID,
-                      target.pane == session.activePaneIndex, target.stream == session.layoutMeta?.streamID,
-                      session.renderer?.shows(visibleRect(for: size), stream: target.stream,
-                                               region: session.videoRegion, revision: session.viewRevision) == true,
+                guard canvasTarget(size) == owner,
                       let delta = motion.step(elapsed: ProcessInfo.processInfo.systemUptime - start) else { break }
                 sendScroll(phase: 2, delta: delta)
             }

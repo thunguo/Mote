@@ -430,6 +430,24 @@ impl FfiMoteHost {
         }
     }
 
+    pub fn send_clipboard_update(
+        &self,
+        session_id: u64,
+        mime_type: String,
+        data: Vec<u8>,
+        content_hash: u64,
+    ) -> Result<(), FfiError> {
+        let guard = self.host.try_read().map_err(|_| FfiError::Core {
+            msg: "host unavailable".into(),
+        })?;
+        let host = guard.as_ref().ok_or_else(|| FfiError::Core {
+            msg: "host already shut down".into(),
+        })?;
+        Ok(host.try_send_clipboard(session_id, mote_proto::v1::ClipboardSync {
+            mime_type, data, content_hash,
+        })?)
+    }
+
     pub fn send_control_event(&self, event: FfiControlEvent) -> Result<(), FfiError> {
         let msg = event.into_proto();
         self.rt.block_on(async {

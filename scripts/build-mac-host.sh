@@ -80,6 +80,7 @@ swiftc "${COMMON_FLAGS[@]}" \
   -I "$MAC_DIR/Sources/CMoteFFI" \
   -emit-module-path "$BUILD_DIR/HostCore.swiftmodule" \
   -o "$BUILD_DIR/HostCore.o" \
+  "$MAC_DIR/Sources/HostCore/ClipboardSubscription.swift" \
   "$MAC_DIR/Sources/HostCore/PtyTerminalService.swift" \
   "$MAC_DIR/Sources/HostCore/HostNetwork.swift" \
   "$MAC_DIR/Sources/HostCore/InteractionContext.swift" \

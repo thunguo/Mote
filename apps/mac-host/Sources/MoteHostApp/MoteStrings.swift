@@ -34,7 +34,8 @@ enum MoteStrings {
 
     // Menu Bar Controls
     static var privacyCurtain: String { t("隐私幕布", "Privacy Curtain") }
-    static var privacyCurtainHint: String { t("远程操控时熄灭 Mac 屏幕", "Blanks your Mac displays during remote control") }
+    static var privacyCurtainHint: String { t("遮住 Mac 屏幕。按 ⌃⌥⌘ Esc 可在本机解除。", "Cover Mac displays. Press ⌃⌥⌘ Esc on this Mac to uncover them.") }
+    static var curtainFailed: String { t("幕布未开启。无法确认所有屏幕都被遮住，或解除快捷键已被占用。", "Curtain off. A display could not be covered or the release shortcut is unavailable.") }
     static var pairNewDevice: String { t("配对设备", "Pair Device") }
     static var scanPhone: String { t("手机扫码", "Scan with phone") }
     static var hideQR: String { t("收起二维码", "Hide QR Code") }
@@ -44,7 +45,7 @@ enum MoteStrings {
     static var copied: String { t("已复制", "Copied") }
     static var refreshQR: String { t("刷新", "Refresh") }
     static var settings: String { t("设置…", "Settings…") }
-    static var activeSessionApp: String { t("当前画面", "Active View") }
+    static var captureScope: String { t("采集范围", "Capture Scope") }
     static var relayApplied: String { t("已保存并重启传输引擎", "Saved and restarted transport") }
     static var liveConnection: String { t("当前连接", "Current Connection") }
     static var selectedPath: String { t("已选路径", "Selected Path") }
@@ -113,6 +114,9 @@ enum MoteStrings {
     static var privateHelp: String { t("只允许列表内的中继，保留 IP 直连。关闭公共发现和 mDNS。手机需配置兼容的中继地址。", "Only listed relays and direct IP connections are allowed. Public discovery and mDNS are off. Configure compatible relays on the phone.") }
     static var invalidRelay: String { t("中继设置未生效。请在网络设置中检查策略和每个中继网址，再保存。", "Relay settings were not applied. Check the policy and each URL in Network before saving.") }
     static var hostStartFailed: String { t("传输服务未启动，请检查网络设置后重试。", "Transport could not start. Check Network settings and retry.") }
+    static var relayRestored: String { t("新设置未保存，已恢复上次的网络设置。", "Changes were not saved. Previous network settings restored.") }
+    static var publicRestartPaused: String { t("仅私有中继未能启动，已暂停服务。请修改后重试，或明确选择允许公共中继再启动。", "Private relays could not start. Service paused. Retry or explicitly select a public relay policy.") }
+    static var retryTransport: String { t("重试启动", "Retry Start") }
     static var relayFooter: String { t("如果直连不可用，可通过默认中继连接。", "Default relays can connect you if a direct path is unavailable.") }
     static var reconnectNote: String { t("更改配置后，手机需要重新连接。", "Your phone needs to reconnect after a change.") }
     static var applyAndRestart: String { t("保存并重连", "Save & Reconnect") }
@@ -126,7 +130,12 @@ enum MoteStrings {
         t("撤销对 \(name) 的信任？", "Revoke trust for \(name)?")
     }
     static var revokeNote: String { t("这台设备以后需要重新配对。", "This device will need to pair again.") }
-    static var revokeOnlineNote: String { t("当前连接会保留，下次连接需要重新配对。", "The current session stays connected. Pair again for future sessions.") }
+    static var revokeOnlineNote: String { t("撤销后将断开这台设备。下次连接需要重新配对。", "This device will disconnect and need to pair again.") }
+    static var revokeAndDisconnect: String { t("撤销并断开", "Revoke & End") }
+    static var disconnect: String { t("断开连接", "Disconnect") }
+    static func disconnectPrompt(_ name: String) -> String { t("断开与 \(name) 的连接？", "Disconnect \(name)?") }
+    static var disconnectNote: String { t("将重启传输服务。这台设备仍受信任，可能会自动重连。", "Transport will restart. This device stays trusted and may reconnect automatically.") }
+    static var deviceChanged: String { t("设备或连接状态已变化，请核对后重试。", "The device or connection changed. Check the list and try again.") }
     static var revokeError: String { t("未能撤销信任，请检查设备列表后重试。", "Couldn’t revoke trust. Check the device list and try again.") }
     static var cancel: String { t("取消", "Cancel") }
 }

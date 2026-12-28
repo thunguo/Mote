@@ -73,7 +73,7 @@ rustup target add aarch64-apple-ios
 3. **Focus on the note.** When Mote detects multiple panes, tap the main pane in the bottom bar. Tap **Window** to see the full window and title bar. Tap the title at the top to switch windows.
 4. **Pick up where you left off.** Return to **Apps**. **Continue** appears when Mote can still identify a window you visited. On later connections, select your saved Mac.
 
-> Pair only devices you trust. The pairing code is short-lived and single-use. Keep it private. A paired phone can control your Mac, access files and run commands. To remove access, disconnect the current session and revoke the phone under **Settings → Devices** on the Mac.
+> Pair only devices you trust. The pairing code is short-lived and single-use. Keep it private. A paired phone can control your Mac, access files and run commands.
 
 | To do this | On your iPhone |
 | --- | --- |
@@ -85,6 +85,14 @@ rustup target add aarch64-apple-ios
 | Correct a pane boundary | Open **Layout and Controls → Edit Columns**, drag the dividers and select a default area. |
 
 **Fit Portrait** changes the actual window on your Mac. Choose **Restore Original Mac Size** to undo the resize. For a closer look on the phone alone, pinch to zoom.
+
+### Session controls
+
+Tap the connection badge in **Apps** to open connection settings.
+
+- **Clipboard** — Auto-sync starts off. You can paste manually or enable syncing and choose which direction new text and images travel.
+- **Privacy Curtain** — Wait for the Mac to confirm that its displays are covered. To lift the curtain locally, press **Control + Option + Command + Esc** on the Mac.
+- **Device access** — Open **Settings → Devices** on the Mac. **Disconnect** ends the connection but keeps the phone trusted, so it may reconnect. To remove access, choose **Revoke Trust** and confirm **Revoke & End** if the phone is online. It will need to pair again.
 
 ## Design preview
 

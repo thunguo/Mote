@@ -20,7 +20,14 @@ final class HostAppState: ObservableObject {
     @Published var trustedPeers: [FfiTrustedPeer] = []
     @Published var screenRecordingGranted = false
     @Published var accessibilityGranted = false
-    @Published var relayDraft = HostRelaySettings(
+    @Published var relayDraft: HostRelaySettings {
+        didSet {
+            relayError = nil
+            relaySavedBanner = nil
+        }
+    }
+    private static let publicRestartPaused = "mote.host.public_restart_paused"
+    private var savedRelay = HostRelaySettings(
         stored: UserDefaults.standard.object(forKey: "mote.host.relay_settings"),
         legacy: UserDefaults.standard.string(forKey: "mote.host.custom_relay_url")
     )
@@ -38,14 +45,10 @@ final class HostAppState: ObservableObject {
     private var hostRevision: UInt64 = 0
 
     init() {
+        relayDraft = savedRelay
         refreshPermissions()
-        do {
-            let relay = try makeRelayConfig(mode: relayDraft.mode.rawValue, urls: relayDraft.addresses)
-            startHost(mode: relayDraft.mode, relay: relay)
-        } catch {
-            hostError = MoteStrings.invalidRelay
-            relayError = MoteStrings.invalidRelay
-        }
+        startSavedRelay()
+        relayError = hostError
     }
 
     var hostDisplayName: String {
@@ -194,42 +197,85 @@ final class HostAppState: ObservableObject {
         }
     }
 
+    var relayChanged: Bool { relayDraft.differs(from: savedRelay) }
+    var canStartRelay: Bool { !restarting && (relayChanged || !isRunning) }
+
+    func discardRelayDraft() {
+        relayDraft = savedRelay
+        if !isRunning { relayError = hostError }
+    }
+
     func applyRelay() {
-        guard !restarting else { return }
-        let settings = relayDraft
-        relaySavedBanner = nil
+        guard canStartRelay else { return }
+        let candidate = relayDraft
         let relay: String?
         do {
-            relay = try makeRelayConfig(mode: settings.mode.rawValue, urls: settings.addresses)
+            relay = try makeRelayConfig(mode: candidate.mode.rawValue, urls: candidate.addresses)
         } catch {
             relayError = MoteStrings.invalidRelay
             return
         }
         relayError = nil
+        relaySavedBanner = nil
+        restart(after: coordinator?.shutdown()) {
+            let defaults = UserDefaults.standard
+            self.startHost(mode: candidate.mode, relay: relay)
+            guard self.isRunning else {
+                // A failed switch to private-only cannot automatically resume
+                // public discovery, even on the next app launch.
+                guard candidate.canRestore(self.savedRelay) else {
+                    defaults.set(true, forKey: Self.publicRestartPaused)
+                    self.hostError = MoteStrings.publicRestartPaused
+                    self.relayError = self.hostError
+                    return
+                }
+                if candidate.differs(from: self.savedRelay) { self.startSavedRelay() }
+                self.relayError = self.isRunning ? MoteStrings.relayRestored : self.hostError
+                return
+            }
+            defaults.set(candidate.stored, forKey: "mote.host.relay_settings")
+            defaults.removeObject(forKey: "mote.host.custom_relay_url")
+            defaults.removeObject(forKey: Self.publicRestartPaused)
+            self.savedRelay = HostRelaySettings(stored: candidate.stored, legacy: nil)
+            self.relayDraft = self.savedRelay
+            self.relaySavedBanner = MoteStrings.relayApplied
+            let revision = self.hostRevision
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(3))
+                if revision == self.hostRevision { self.relaySavedBanner = nil }
+            }
+        }
+    }
+
+    private func startSavedRelay() {
+        guard !UserDefaults.standard.bool(forKey: Self.publicRestartPaused) || savedRelay.mode == .privateOnly else {
+            hostError = MoteStrings.publicRestartPaused
+            return
+        }
+        do {
+            let relay = try makeRelayConfig(mode: savedRelay.mode.rawValue, urls: savedRelay.addresses)
+            startHost(mode: savedRelay.mode, relay: relay)
+        } catch {
+            hostError = MoteStrings.invalidRelay
+        }
+    }
+
+    private func restart(after stopped: Task<Void, Never>?, start: @escaping @MainActor () -> Void) {
         restarting = true
         hostRevision &+= 1
+        let revision = hostRevision
         hidePairingQR()
-        let stopped = coordinator?.shutdown()
         coordinator = nil
         isRunning = false
         endpointID = ""
         trustedPeers = []
         telemetry = HostTelemetrySnapshot(activeLayoutMode: "Standby")
-        UserDefaults.standard.set(settings.stored, forKey: "mote.host.relay_settings")
-        UserDefaults.standard.removeObject(forKey: "mote.host.custom_relay_url")
         Task { @MainActor in
-            // A configuration change must never leave two controllers running.
+            // Never run two controllers or start a host after the user quit.
             await stopped?.value
-            startHost(mode: settings.mode, relay: relay)
-            restarting = false
-            guard isRunning else {
-                relayError = hostError
-                return
-            }
-            relaySavedBanner = MoteStrings.relayApplied
-            let revision = hostRevision
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
-            if revision == hostRevision { relaySavedBanner = nil }
+            guard self.hostRevision == revision else { return }
+            start()
+            self.restarting = false
         }
     }
 
@@ -326,13 +372,26 @@ final class HostAppState: ObservableObject {
         trustedPeers = coordinator?.listTrustedPeers() ?? []
     }
 
-    func revokePeer(_ peer: FfiTrustedPeer) -> Bool {
-        defer { refreshTrustedPeers() }
-        guard let coordinator, coordinator.listTrustedPeers().contains(peer) else { return false }
-        return coordinator.revokePeer(endpointID: peer.endpointId)
+    func manageDevice(_ action: HostDeviceAction, peer: FfiTrustedPeer) -> String? {
+        guard !restarting, let coordinator else { return MoteStrings.deviceChanged }
+        switch coordinator.performDeviceAction(action, peer: peer) {
+        case .stale:
+            refreshTrustedPeers()
+            return MoteStrings.deviceChanged
+        case .failed:
+            refreshTrustedPeers()
+            return MoteStrings.revokeError
+        case .revoked:
+            refreshTrustedPeers()
+        case let .restarting(stopped):
+            // Device actions must never apply a draft left on the Network tab.
+            restart(after: stopped) { self.startSavedRelay() }
+        }
+        return nil
     }
 
     func shutdown() {
+        hostRevision &+= 1
         qrTimerTask?.cancel()
         coordinator?.shutdown()
     }
@@ -494,6 +553,12 @@ struct MenuBarPopoverView: View {
                         .padding(.top, 10)
                 }
             }
+            if state.telemetry.curtainFailed {
+                Label(MoteStrings.curtainFailed, systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(HostStyle.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 10)
+            }
             if let banner = state.recentPairingBanner {
                 Label(banner, systemImage: "checkmark.circle.fill")
                     .foregroundStyle(HostStyle.green)
@@ -580,7 +645,7 @@ struct MenuBarPopoverView: View {
             if showingView {
                 HostDivider()
                 HStack(spacing: 10) {
-                    Text(MoteStrings.activeSessionApp)
+                    Text(MoteStrings.captureScope)
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(HostStyle.secondary)
                         .fixedSize()
@@ -764,12 +829,41 @@ struct MenuBarPopoverView: View {
     }
 }
 
+// Settings can retain its SwiftUI content when the native window closes.
+// Observe only this window, never a curtain, popover or another app's window.
+private struct SettingsWindowClose: NSViewRepresentable {
+    let onClose: () -> Void
+
+    final class Observer: NSView {
+        var onClose: (() -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            NotificationCenter.default.removeObserver(self, name: NSWindow.willCloseNotification, object: nil)
+            if let window {
+                NotificationCenter.default.addObserver(self, selector: #selector(closing(_:)),
+                    name: NSWindow.willCloseNotification, object: window)
+            }
+        }
+
+        @objc private func closing(_ notification: Notification) { onClose?() }
+    }
+
+    func makeNSView(context: Context) -> Observer { Observer() }
+    func updateNSView(_ view: Observer, context: Context) { view.onClose = onClose }
+}
+
 struct HostSettingsView: View {
     @ObservedObject var state: HostAppState
     @State private var tab = Tab.general
     @State private var detailsVisible = false
-    @State private var pendingRevoke: FfiTrustedPeer?
-    @State private var revokeFailed = false
+    @State private var pendingAction: PendingAction?
+    @State private var deviceError: String?
+
+    private struct PendingAction {
+        let peer: FfiTrustedPeer
+        let action: HostDeviceAction
+    }
 
     private enum Tab: CaseIterable {
         case general, network, devices
@@ -810,23 +904,23 @@ struct HostSettingsView: View {
                 .id(tab)
                 .scrollBounceBehavior(.basedOnSize)
             }
-            .disabled(pendingRevoke != nil)
-            .accessibilityHidden(pendingRevoke != nil)
+            .disabled(pendingAction != nil)
+            .accessibilityHidden(pendingAction != nil)
 
-            if let peer = pendingRevoke {
+            if let pendingAction {
                 HostStyle.text.opacity(0.17)
                     .contentShape(Rectangle())
-                    .onTapGesture { pendingRevoke = nil }
+                    .onTapGesture { self.pendingAction = nil }
                     .accessibilityHidden(true)
-                confirmation(for: peer)
+                confirmation(for: pendingAction)
             }
         }
         .font(.system(size: 14, weight: .medium))
         .foregroundStyle(HostStyle.text)
         .buttonStyle(HostButtonStyle())
         .frame(width: 610, height: 522)
-        .background(HostStyle.settings)
-        .ignoresSafeArea(.container, edges: .top)
+        // Settings may retain a native title bar. Only the background can extend under it.
+        .background(HostStyle.settings.ignoresSafeArea(.container))
         .task(id: tab) {
             switch tab {
             case .devices:
@@ -839,10 +933,14 @@ struct HostSettingsView: View {
                 }
             }
         }
-        .onDisappear {
-            pendingRevoke = nil
-            revokeFailed = false
-        }
+        .background(SettingsWindowClose(onClose: discardSettings))
+        .onDisappear(perform: discardSettings)
+    }
+
+    private func discardSettings() {
+        pendingAction = nil
+        deviceError = nil
+        state.discardRelayDraft()
     }
 
     private var header: some View {
@@ -1014,24 +1112,22 @@ struct HostSettingsView: View {
                 }
                 Spacer(minLength: 0)
                 Button(action: state.applyRelay) {
-                    Text(state.restarting ? MoteStrings.starting : MoteStrings.applyAndRestart)
+                    Text(state.restarting ? MoteStrings.starting :
+                            state.relayChanged || state.isRunning ? MoteStrings.applyAndRestart : MoteStrings.retryTransport)
                         .font(.system(size: 13.5, weight: .semibold))
                         .padding(.horizontal, 16)
                         .frame(minWidth: 120, minHeight: 36)
                         .foregroundStyle(.white)
                         .background(HostStyle.primaryButton, in: RoundedRectangle(cornerRadius: 10))
                 }
-                .disabled(state.restarting)
+                .disabled(!state.canStartRelay)
+                .opacity(state.canStartRelay ? 1 : 0.48)
                 .fixedSize()
             }
             .font(.system(size: 12.5, weight: .medium))
             .padding(.top, 23)
         }
         .padding(.top, 22)
-        .onChange(of: state.relayDraft) { _, _ in
-            state.relayError = nil
-            state.relaySavedBanner = nil
-        }
     }
 
     @ViewBuilder private var details: some View {
@@ -1125,8 +1221,8 @@ struct HostSettingsView: View {
                     }
                 }
             }
-            if revokeFailed {
-                Label(MoteStrings.revokeError, systemImage: "exclamationmark.triangle")
+            if let error = deviceError ?? state.hostError {
+                Label(error, systemImage: "exclamationmark.triangle")
                     .foregroundStyle(HostStyle.warning)
                     .padding(.top, 14)
             }
@@ -1164,9 +1260,20 @@ struct HostSettingsView: View {
             .help(info)
             .accessibilityHint(info)
             Spacer(minLength: 6)
+            if online {
+                Button {
+                    prompt(peer, revoke: false)
+                } label: {
+                    Text(MoteStrings.disconnect)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(HostStyle.blue)
+                        .frame(width: 90, height: 32)
+                        .background(HostStyle.blueFill, in: RoundedRectangle(cornerRadius: 10))
+                }
+                .accessibilityLabel(MoteStrings.disconnectPrompt(name))
+            }
             Button(role: .destructive) {
-                revokeFailed = false
-                pendingRevoke = peer
+                prompt(peer, revoke: true)
             } label: {
                 Text(MoteStrings.revoke)
                     .font(.system(size: 13, weight: .semibold))
@@ -1180,28 +1287,43 @@ struct HostSettingsView: View {
         .frame(minHeight: 76)
     }
 
-    private func confirmation(for peer: FfiTrustedPeer) -> some View {
-        let online = state.telemetry.connectedPeerID == peer.endpointId
+    private func prompt(_ peer: FfiTrustedPeer, revoke: Bool) {
+        deviceError = nil
+        let session = peer.endpointId == state.telemetry.connectedPeerID ? state.telemetry.sessionID : nil
+        pendingAction = PendingAction(peer: peer, action: HostDeviceAction(
+            peerID: peer.endpointId, sessionID: session, revoke: revoke))
+    }
+
+    private func confirmation(for item: PendingAction) -> some View {
+        let peer = item.peer
+        let revoke = item.action.revoke
+        let online = item.action.sessionID != nil
         return VStack(spacing: 0) {
             Image(systemName: "checkmark.shield")
                 .font(.system(size: 27, weight: .medium))
                 .foregroundStyle(HostStyle.red)
                 .frame(height: 31)
                 .accessibilityHidden(true)
-            Text(MoteStrings.revokePrompt(peer.deviceName))
+            Text(revoke ? MoteStrings.revokePrompt(peer.deviceName) : MoteStrings.disconnectPrompt(peer.deviceName))
                 .font(.system(size: 17, weight: .bold))
                 .lineLimit(2)
                 .truncationMode(.middle)
                 .padding(.top, 19)
                 .accessibilityAddTraits(.isHeader)
-            Text(online ? MoteStrings.revokeOnlineNote : MoteStrings.revokeNote)
+            if state.trustedPeers.contains(where: { $0.endpointId != peer.endpointId && $0.deviceName == peer.deviceName }) {
+                Text(peer.endpointId.prefix(12) + "…")
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(HostStyle.secondary)
+                    .padding(.top, 5)
+            }
+            Text(!revoke ? MoteStrings.disconnectNote : online ? MoteStrings.revokeOnlineNote : MoteStrings.revokeNote)
                 .font(.system(size: 14, weight: .medium))
                 .foregroundStyle(HostStyle.secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 15)
             HStack(spacing: 14) {
                 Button {
-                    pendingRevoke = nil
+                    pendingAction = nil
                 } label: {
                     Text(MoteStrings.cancel)
                         .frame(maxWidth: .infinity, minHeight: 45)
@@ -1209,10 +1331,10 @@ struct HostSettingsView: View {
                 }
                 .keyboardShortcut(.cancelAction)
                 Button(role: .destructive) {
-                    revokeFailed = !state.revokePeer(peer)
-                    pendingRevoke = nil
+                    deviceError = state.manageDevice(item.action, peer: peer)
+                    pendingAction = nil
                 } label: {
-                    Text(MoteStrings.revoke)
+                    Text(!revoke ? MoteStrings.disconnect : online ? MoteStrings.revokeAndDisconnect : MoteStrings.revoke)
                         .frame(maxWidth: .infinity, minHeight: 45)
                         .foregroundStyle(.white)
                         .background(HostStyle.destructiveButton, in: RoundedRectangle(cornerRadius: 13))
@@ -1296,7 +1418,6 @@ struct MoteHostApp: App {
         Settings {
             HostSettingsView(state: state)
         }
-        .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentSize)
     }
 }

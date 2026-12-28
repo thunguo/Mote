@@ -6,6 +6,7 @@ import CoreGraphics
 struct CanvasGestureTests {
     static func main() {
         testOwnership()
+        testPresentedTarget()
         testPrecisionRelease()
         testScroll()
         testMomentum()
@@ -44,6 +45,39 @@ struct CanvasGestureTests {
             precondition(abs(lens.viewport.height * size.height - radius) < 0.00001)
         }
         print("Canvas ownership, scrolling, inertia, zoom and loupe tests passed")
+    }
+
+    static func testPresentedTarget() {
+        let display = CGSize(width: 1206, height: 2001)
+        let full = CGRect(x: 0, y: 0, width: 1, height: 1)
+        func view(window: UInt32 = 21, stream: UInt64 = 10, pane: Int = 1,
+                  revision: UInt64 = 4, generation: Int = 1, keyboard: Bool = false,
+                  pixels: CGSize? = nil, visible: CGRect? = nil, coverage: CGRect? = nil) -> CanvasTarget {
+            CanvasTarget(window: window, pane: pane, stream: stream, revision: revision,
+                         generation: generation, editing: keyboard, pixels: pixels ?? display,
+                         coverage: coverage ?? full, visible: visible ?? full)
+        }
+        var pending = CanvasContact(target: nil)
+        precondition(!pending.validate(view()) && !pending.acceptsTap)
+        var steady = CanvasContact(target: view())
+        for _ in 0..<20 { precondition(steady.validate(view())) }
+        precondition(steady.acceptsTap)
+        let changed: [CanvasTarget?] = [
+            nil, view(window: 22), view(stream: 11), view(pane: 2),
+            view(revision: 6), // back to same pane after two quick switches
+            view(keyboard: true), view(generation: 3), // keyboard shown and hidden
+            view(pixels: CGSize(width: 2001, height: 1206)),
+            view(pixels: CGSize(width: 1206, height: 2175)), // missing bottom row
+            view(visible: full.insetBy(dx: 0.1, dy: 0.1)), view(coverage: full.offsetBy(dx: 1, dy: 0))
+        ]
+        for target in changed {
+            var press = CanvasContact(target: view())
+            precondition(!press.validate(target))
+            precondition(!press.validate(view())) // no replay after the original view reappears
+            precondition(!press.acceptsTap && !press.acceptsDrag && !press.acceptsHold)
+            press.join()
+            precondition(!press.acceptsRightTap)
+        }
     }
 
     static func testOwnership() {
@@ -150,6 +184,17 @@ struct CanvasGestureTests {
         precondition(turning.release(CGPoint(x: 800, y: -500)) == CGPoint(x: 800, y: 0))
         precondition(turning.pixels(for: vertical) == CGPoint(x: 0, y: -48))
         precondition(turning.release(CGPoint(x: 800, y: -500)) == CGPoint(x: 0, y: -500))
+
+        // A slightly diagonal start should not give a vertical list sideways inertia.
+        let list = scroll(CGPoint(x: 7, y: -9), zoom: 3)
+        _ = list.pixels(for: CGPoint(x: 1, y: -7))
+        _ = list.pixels(for: CGPoint(x: 0.5, y: -0.5))
+        precondition(list.pixels(for: CGPoint(x: 2, y: -6)) == CGPoint(x: 0, y: -6))
+        precondition(list.release(CGPoint(x: 600, y: -500)) == CGPoint(x: 0, y: -500))
+        _ = list.pixels(for: CGPoint(x: 8, y: 0))
+        _ = list.pixels(for: CGPoint(x: 0.5, y: 1))
+        precondition(list.pixels(for: CGPoint(x: 6, y: 1)) == CGPoint(x: 6, y: 0))
+        precondition(list.release(CGPoint(x: 400, y: 900)) == CGPoint(x: 400, y: 0))
 
         let diagonal = scroll(CGPoint(x: -8, y: 9), zoom: 4)
         var total = CGPoint.zero

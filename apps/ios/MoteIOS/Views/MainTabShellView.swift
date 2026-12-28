@@ -16,21 +16,24 @@ public struct MainTabShellView: View {
 
     public var body: some View {
         ZStack {
-            TabView(selection: $session.selectedTab) {
-                StageView(session: session, searching: $searching)
-                    .toolbar(.hidden, for: .tabBar).tag(MoteMainTab.apps)
-                NativeTerminalView(session: session)
-                    .toolbar(.hidden, for: .tabBar).tag(MoteMainTab.terminal)
-                NativeFilesView(session: session)
-                    .toolbar(.hidden, for: .tabBar).tag(MoteMainTab.files)
-            }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                if !searching && (!keyboardVisible || inWindow) {
+            // Give the switcher its own row. A child TabView can ignore an
+            // inherited bottom inset, leaving the terminal field underneath it.
+            VStack(spacing: 0) {
+                TabView(selection: $session.selectedTab) {
+                    StageView(session: session, searching: $searching)
+                        .toolbar(.hidden, for: .tabBar).tag(MoteMainTab.apps)
+                    NativeTerminalView(session: session)
+                        .toolbar(.hidden, for: .tabBar).tag(MoteMainTab.terminal)
+                    NativeFilesView(session: session)
+                        .toolbar(.hidden, for: .tabBar).tag(MoteMainTab.files)
+                }
+                if !searching && !keyboardVisible && !inWindow {
                     HStack(spacing: 0) {
                         tab(.apps, L10n.tabApps, "square.grid.2x2")
                         tab(.terminal, L10n.tabTerminal, "terminal")
                         tab(.files, L10n.tabFiles, "folder")
                     }
+                    .fixedSize(horizontal: false, vertical: true)
                     .padding(5)
                     .background(MoteUI.surface, in: Capsule())
                     .overlay(Capsule().strokeBorder(MoteUI.line, lineWidth: 0.5))
@@ -39,6 +42,7 @@ public struct MainTabShellView: View {
                     .environment(\.colorScheme, session.selectedTab == .terminal ? .light : appearance)
                 }
             }
+            .background((session.selectedTab == .terminal ? MoteUI.terminal : MoteUI.background).ignoresSafeArea(.container))
             .allowsHitTesting(!inWindow)
             .accessibilityHidden(inWindow)
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in

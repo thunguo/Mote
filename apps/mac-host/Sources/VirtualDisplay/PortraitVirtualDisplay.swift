@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
 
@@ -197,45 +198,176 @@ public final class PortraitVirtualDisplayManager: @unchecked Sendable {
     }
 }
 
-/// Privacy Curtain: blanks physical displays with opaque black shield windows during remote control.
+/// A request is not confirmation. Require a distinct, on-screen, opaque window
+/// covering every display, including any display added while the curtain is up.
+struct CurtainCoverage {
+    struct Shield {
+        let id: CGWindowID
+        let frame: CGRect
+        let visible: Bool
+    }
+
+    static func verified(_ screens: [CGDirectDisplayID: CGRect],
+                         shields: [CGDirectDisplayID: Shield]) -> Set<CGWindowID>? {
+        guard !screens.isEmpty, screens.count == shields.count else { return nil }
+        var ids = Set<CGWindowID>()
+        for (display, frame) in screens {
+            guard display != 0, !frame.isEmpty, !frame.isInfinite,
+                  let shield = shields[display], shield.visible, shield.frame == frame,
+                  shield.id > 0, ids.insert(shield.id).inserted else { return nil }
+        }
+        return ids
+    }
+}
+
 @MainActor
 public final class PrivacyCurtainController {
-    private var shieldWindows: [NSWindow] = []
-    public var shieldIDs: Set<CGWindowID> {
-        Set(shieldWindows.compactMap { CGWindowID(exactly: $0.windowNumber) })
+    public enum Result: String, Sendable {
+        case on = "curtain_on", off = "curtain_off"
+        case failed = "curtain_failed", emergency = "curtain_emergency"
     }
-    public private(set) var isEnabled = false
 
-    public init() {}
+    public static let shared = PrivacyCurtainController()
+    private var owner: UUID?
+    private var report: ((Result, Set<CGWindowID>) -> Void)?
+    private var windows: [CGDirectDisplayID: NSWindow] = [:]
+    private var screenObserver: NSObjectProtocol?
+    private var spaceObserver: NSObjectProtocol?
+    private var retry: Task<Void, Never>?
+    private var shortcut: EventHotKeyRef?
+    private var handler: EventHandlerRef?
 
-    public func setEnabled(_ enabled: Bool, excludingDisplayID: CGDirectDisplayID? = nil) {
-        guard enabled != isEnabled else { return }
-        isEnabled = enabled
-        if enabled {
-            for screen in NSScreen.screens {
-                if let screenNum = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
-                   let excluded = excludingDisplayID,
-                   CGDirectDisplayID(screenNum.uint32Value) == excluded {
-                    continue
-                }
-                let win = NSWindow(
-                    contentRect: screen.frame,
-                    styleMask: .borderless,
-                    backing: .buffered,
-                    defer: false
-                )
-                win.backgroundColor = .black
-                win.level = .screenSaver
-                win.ignoresMouseEvents = true
-                win.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
-                win.orderFrontRegardless()
-                shieldWindows.append(win)
+    private init() {}
+
+    public func setEnabled(_ enabled: Bool, owner: UUID,
+                           report: @escaping (Result, Set<CGWindowID>) -> Void) {
+        guard self.owner == nil || self.owner == owner else {
+            report(.failed, [])
+            return
+        }
+        self.owner = owner
+        self.report = report
+        guard enabled else { finish(.off); return }
+        if screenObserver == nil {
+            // No blanket keyboard monitor or new Accessibility prompt. If this
+            // shortcut is in use the Mac must remain accessible.
+            guard installShortcut() else { finish(.failed); return }
+            let changed: @Sendable (Notification) -> Void = { [weak self] _ in
+                Task { @MainActor in self?.reconcile() }
+            }
+            screenObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didChangeScreenParametersNotification,
+                object: nil, queue: .main, using: changed)
+            spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.activeSpaceDidChangeNotification,
+                object: nil, queue: .main, using: changed)
+        }
+        reconcile()
+    }
+
+    /// A late teardown from a previous host must never remove another host's shields.
+    public func release(owner: UUID) {
+        if self.owner == owner { finish(.off, notify: false) }
+    }
+
+    private func finish(_ result: Result, notify: Bool = true) {
+        let callback = report
+        report = nil
+        owner = nil
+        retry?.cancel()
+        retry = nil
+        if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
+        if let spaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver) }
+        screenObserver = nil
+        spaceObserver = nil
+        for win in windows.values { win.orderOut(nil) }
+        windows.removeAll()
+        if let shortcut { UnregisterEventHotKey(shortcut) }
+        if let handler { RemoveEventHandler(handler) }
+        shortcut = nil
+        handler = nil
+        if notify { callback?(result, []) }
+    }
+
+    private func reconcile(canRetry: Bool = true) {
+        guard owner != nil else { return }
+        retry?.cancel()
+        var screens: [CGDirectDisplayID: CGRect] = [:]
+        for screen in NSScreen.screens {
+            guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+                  screens.updateValue(screen.frame, forKey: id.uint32Value) == nil else {
+                finish(.failed)
+                return
+            }
+        }
+        for (display, frame) in screens {
+            let win = windows[display] ?? Self.makeShield(frame: frame)
+            windows[display] = win
+            win.setFrame(frame, display: true)
+            win.orderFrontRegardless()
+        }
+        for display in windows.keys.filter({ screens[$0] == nil }) {
+            windows.removeValue(forKey: display)?.orderOut(nil)
+        }
+        let shields = windows.mapValues { win in
+            let id = CGWindowID(exactly: win.windowNumber) ?? 0
+            // Query just our own shield's WindowServer metadata. No pixels,
+            // window names or other applications' windows are enumerated.
+            let metadata = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]]
+            let onScreen = metadata?.first?[kCGWindowIsOnscreen as String] as? Bool == true
+            return CurtainCoverage.Shield(id: id, frame: win.frame,
+                visible: onScreen && win.isVisible && win.isOpaque && win.alphaValue == 1 && win.level == .screenSaver)
+        }
+        if let ids = CurtainCoverage.verified(screens, shields: shields) {
+            report?(.on, ids)
+        } else if canRetry {
+            // AppKit and WindowServer can briefly disagree during a display change.
+            retry = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+                self?.reconcile(canRetry: false)
             }
         } else {
-            for win in shieldWindows {
-                win.orderOut(nil)
-            }
-            shieldWindows.removeAll()
+            finish(.failed)
         }
+    }
+
+    private static func makeShield(frame: CGRect) -> NSWindow {
+        let win = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+        win.backgroundColor = .black
+        win.isOpaque = true
+        win.canHide = false
+        win.level = .screenSaver
+        win.ignoresMouseEvents = true
+        win.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+        if let view = win.contentView {
+            let hint = NSTextField(labelWithString: "Mote   ·   ⌃⌥⌘ Esc")
+            hint.textColor = NSColor(white: 0.55, alpha: 1)
+            hint.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(hint)
+            NSLayoutConstraint.activate([
+                hint.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+                hint.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -32)
+            ])
+        }
+        return win
+    }
+
+    private func installShortcut() -> Bool {
+        var type = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        let target = GetApplicationEventTarget()
+        guard InstallEventHandler(target, { _, event, _ in
+            var id = EventHotKeyID()
+            guard GetEventParameter(event, EventParamName(kEventParamDirectObject),
+                                    EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size,
+                                    nil, &id) == noErr, id.signature == 0x4D6F7465, id.id == 1 else {
+                return OSStatus(eventNotHandledErr)
+            }
+            // The application event target runs on AppKit's main event loop.
+            MainActor.assumeIsolated { PrivacyCurtainController.shared.finish(.emergency) }
+            return noErr
+        }, 1, &type, nil, &handler) == noErr else { return false }
+        let id = EventHotKeyID(signature: 0x4D6F7465, id: 1)
+        return RegisterEventHotKey(UInt32(kVK_Escape), UInt32(controlKey | optionKey | cmdKey),
+                                   id, target, 0, &shortcut) == noErr
     }
 }

@@ -112,6 +112,7 @@ fn snapshot(
 /// so a concurrent route change invalidates that comparison.
 pub(crate) struct Monitored {
     pub conn: Connection,
+    pub retry: Arc<std::sync::OnceLock<crate::relay::Retry>>,
     revision: Arc<AtomicU64>,
     observer: Option<std::sync::Mutex<crate::quality::Observer>>,
     task: tokio::task::JoinHandle<()>,
@@ -131,6 +132,7 @@ impl Monitored {
         });
         Self {
             conn,
+            retry: Arc::default(),
             revision,
             observer: crate::quality::Observer::from_env().map(std::sync::Mutex::new),
             task,

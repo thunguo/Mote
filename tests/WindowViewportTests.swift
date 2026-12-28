@@ -4,6 +4,16 @@ import Foundation
 @main
 enum WindowViewportTests {
     static func main() {
+        let first = CGSize(width: 402, height: 667)
+        precondition(WindowViewport.pixels(first, scale: 3) == CGSize(width: 1206, height: 2001))
+        precondition(WindowViewport.pixels(CGSize(width: 402, height: 667.333), scale: 3)
+                     == CGSize(width: 1206, height: 2002))
+        precondition(WindowViewport.pixels(.zero, scale: 3) == nil)
+        precondition(WindowViewport.pixels(first, scale: .infinity) == nil)
+        // Equal normalized transforms can still represent different drawables.
+        let smaller = CGSize(width: first.width / 2, height: first.height / 2)
+        precondition(WindowViewport.pixels(smaller, scale: 3) != WindowViewport.pixels(first, scale: 3))
+
         let reading = CGSize(width: 600, height: 750)
         let downsampled = CGSize(width: 870, height: 1088)
         precondition(ReadingDetail.useful(points: reading, sampledPixels: downsampled, zoom: 1.4))
@@ -19,6 +29,10 @@ enum WindowViewportTests {
         precondition(KeyboardCanvas.size(available: expanded, editing: false, previous: nil) == expanded)
         let rotated = CGSize(width: 722, height: 402)
         precondition(KeyboardCanvas.size(available: rotated, editing: false, previous: typing) == rotated)
+        precondition(KeyboardCanvas.restored(available: expanded, before: expanded, typing: typing))
+        precondition(KeyboardCanvas.restored(available: rotated, before: expanded, typing: typing))
+        precondition(!KeyboardCanvas.restored(available: expanded, before: nil, typing: typing))
+        precondition(!KeyboardCanvas.restored(available: CGSize(width: 402, height: 500), before: expanded, typing: typing))
         let full = CGRect(x: 0, y: 0, width: 1512, height: 876)
         let content = CGRect(x: 0, y: 38, width: 1512, height: 838)
         let side = CGRect(x: 0, y: 38, width: 504, height: 838)

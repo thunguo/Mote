@@ -4,6 +4,29 @@ import Foundation
 @main
 enum CanvasContinuityTests {
     static func main() {
+        var source = SourceProgress()
+        // Equal layout samples are never evidence against a quiet video.
+        for second in 0..<60 {
+            precondition(source.observe(stream: 8, encoded: 1, token: 7, now: Double(second)) == .wait)
+        }
+        precondition(!source.blocks(stream: 8, encoded: 1))
+        precondition(source.observe(stream: 8, encoded: 1, token: 8, now: 61) == .wait)
+        precondition(source.blocks(stream: 8, encoded: 1))
+        precondition(!source.blocks(stream: 8, encoded: 2))
+        precondition(!source.blocks(stream: 9, encoded: 1))
+        precondition(source.observe(stream: 8, encoded: 1, token: 8, now: 61.5) == .wait)
+        precondition(source.observe(stream: 8, encoded: 2, token: 8, now: 62) == .wait)
+        precondition(source.observe(stream: 8, encoded: 2, token: 9, now: 63) == .wait)
+        precondition(source.observe(stream: 9, encoded: 2, token: 9, now: 64) == .wait)
+        precondition(source.observe(stream: 9, encoded: 2, token: 10, now: 65) == .wait)
+        precondition(source.observe(stream: 9, encoded: 2, token: 10, now: 66) == .restart)
+        source.restarting(at: 66)
+        precondition(source.observe(stream: 10, encoded: 1, token: 11, now: 68) == .wait)
+        precondition(source.observe(stream: 10, encoded: 1, token: 12, now: 70) == .wait)
+        precondition(source.observe(stream: 10, encoded: 1, token: 13, now: 72) == .stop)
+        precondition(source.observe(stream: 10, encoded: 1, token: 14, now: 90) == .wait)
+        precondition(source.observe(stream: 10, encoded: 1, token: 15, now: 91) == .restart)
+
         var mac = InteractionContext()
         var canvas = CanvasContinuity()
         precondition(!mac.accepts(0, window: 0, active: 42))

@@ -179,9 +179,10 @@ impl MoteHost {
         let active_conn_sync = Arc::new(std::sync::RwLock::new(None));
         let abr = Arc::new(Mutex::new(AbrController::new(abr)));
 
+        let network = policy.watch(&endpoint);
         let accept_task = tokio::spawn(run_host_accept_loop(
             endpoint.clone(),
-            policy.alternatives(),
+            network.failover.clone(),
             host_name.clone(),
             trusted_peers.clone(),
             active_token.clone(),
@@ -195,7 +196,7 @@ impl MoteHost {
 
         (
             Self {
-                network: policy.watch(&endpoint),
+                network,
                 endpoint,
                 host_name,
                 enable_relay,
@@ -321,6 +322,20 @@ impl MoteHost {
         .map_err(|_| MoteError::NotConnected)
     }
 
+    /// A clipboard read belongs only to the subscriber that requested it.
+    /// Keep the same guard through enqueue, even during client replacement.
+    pub fn try_send_clipboard(
+        &self,
+        session_id: u64,
+        update: mote_proto::v1::ClipboardSync,
+    ) -> Result<(), MoteError> {
+        let session = self.try_media_session(Some(session_id))?;
+        session.ctrl_tx.try_send(ControlMessage {
+            seq: self.seq.fetch_add(1, Ordering::Relaxed),
+            payload: Some(control_message::Payload::ClipboardSync(update)),
+        }).map_err(|_| MoteError::NotConnected)
+    }
+
     /// Check before staging PCM. Encoded packets are revalidated on enqueue.
     pub fn is_active_session(&self, session_id: u64) -> bool {
         self.try_media_session(Some(session_id)).is_ok()
@@ -391,7 +406,17 @@ impl MoteHost {
     }
 
     pub async fn revoke_peer(&self, peer_id: &EndpointId) -> Result<bool, MoteError> {
-        self.trusted_peers.write().await.revoke(peer_id)
+        // Registration keeps a read guard on the same store until its
+        // connection is published. No device can pass between these steps.
+        let mut trusted = self.trusted_peers.write().await;
+        if !trusted.revoke(peer_id)? {
+            return Ok(false);
+        }
+        let active = self.active_conn_sync.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(current) = active.as_ref().filter(|c| c.conn.remote_id() == *peer_id) {
+            current.conn.close(0u32.into(), b"device access revoked");
+        }
+        Ok(true)
     }
 
     pub async fn shutdown(self) {
@@ -403,7 +428,7 @@ impl MoteHost {
 #[allow(clippy::too_many_arguments)]
 async fn run_host_accept_loop(
     endpoint: Endpoint,
-    relays: Option<iroh::RelayMap>,
+    relays: Option<relay::Failover>,
     host_name: String,
     trusted_peers: Arc<RwLock<TrustedPeerStore>>,
     active_token: Arc<RwLock<Option<ActivePairingToken>>>,
@@ -413,7 +438,7 @@ async fn run_host_accept_loop(
     event_tx: mpsc::Sender<HostEvent>,
 ) {
     while let Some(incoming) = endpoint.accept().await {
-        let failover = relays.clone().map(|map| (endpoint.clone(), map));
+        let failover = relays.clone();
         let host_name = host_name.clone();
         let trusted_peers = trusted_peers.clone();
         let active_token = active_token.clone();
@@ -456,7 +481,7 @@ async fn run_host_accept_loop(
 #[allow(clippy::too_many_arguments)]
 async fn handle_host_connection(
     conn: iroh::endpoint::Connection,
-    failover: Option<(Endpoint, iroh::RelayMap)>,
+    failover: Option<relay::Failover>,
     peer_id: EndpointId,
     host_name: String,
     trusted_peers: Arc<RwLock<TrustedPeerStore>>,
@@ -600,6 +625,13 @@ async fn handle_host_connection(
     {
         let permit = event_tx.reserve().await.map_err(|_| MoteError::NotConnected)?;
         let mut guard = active_session.write().await;
+        // Hello may have been accepted before a revocation. Check again
+        // after both streams are ready and serialize publication with revoke.
+        let trusted = trusted_peers.read().await;
+        if !trusted.is_trusted(&peer_id) {
+            conn.close(0u32.into(), b"device access revoked");
+            return Err(MoteError::AuthFailed("device no longer paired".into()));
+        }
         session_id = NEXT_SESSION_ID
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| MoteError::Transport("session IDs exhausted".into()))?;
@@ -611,10 +643,9 @@ async fn handle_host_connection(
             video_tx,
             audio_tx,
         });
-        if let Ok(mut c) = active_conn_sync.write() {
-            if let Some(previous) = c.replace(Monitored::new(conn.clone())) {
-                previous.conn.close(0u32.into(), b"session replaced");
-            }
+        let mut current = active_conn_sync.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(previous) = current.replace(Monitored::new(conn.clone())) {
+            previous.conn.close(0u32.into(), b"session replaced");
         }
         permit.send(HostEvent::ClientConnected {
             peer_id,
@@ -821,7 +852,7 @@ impl Default for ClientConfig {
 pub enum ClientEvent {
     Connected { host_name: String, ack: HelloAck },
     Disconnected { reason: String },
-    /// The selected relay disappeared. Pause input and probe this connection.
+    /// The selected relay went offline or stopped acknowledging probes. Pause input.
     RelayInterrupted,
     ControlReceived(ControlMessage),
     SemanticReceived(SemanticMessage),
@@ -829,13 +860,20 @@ pub enum ClientEvent {
     AudioFrameReceived(AudioFramePacket),
 }
 
+struct ClientBinding {
+    retiring: std::sync::OnceLock<()>,
+    endpoint: Endpoint,
+    network: NetworkWatch,
+}
+
 /// Client engine (shared by iOS SwiftUI, Android Compose, and loopback benchmarks).
 pub struct MoteClient {
     // One endpoint may race several transport paths, never two Mote handshakes.
     dial: Mutex<()>,
-    network: NetworkWatch,
+    binding: std::sync::RwLock<Arc<ClientBinding>>,
     policy: Policy,
-    endpoint: Endpoint,
+    #[cfg(feature = "relay-lab")]
+    isolated: bool,
     config: ClientConfig,
     active_conn: std::sync::RwLock<Option<Monitored>>,
     ctrl_tx: RwLock<Option<mpsc::Sender<ControlMessage>>>,
@@ -847,11 +885,19 @@ pub struct MoteClient {
 impl MoteClient {
     pub async fn bind(config: ClientConfig) -> Result<Self, MoteError> {
         let policy = Policy::parse(config.enable_relay, config.custom_relay_url.as_deref())?;
+        let endpoint = Self::bind_endpoint(&policy, &config, config.secret_key.clone()).await?;
+        Ok(Self::start(endpoint, policy, config))
+    }
+
+    async fn bind_endpoint(
+        policy: &Policy,
+        config: &ClientConfig,
+        key: Option<SecretKey>,
+    ) -> Result<Endpoint, MoteError> {
         let mut builder = policy.builder();
-        if let Some(sk) = config.secret_key.clone() {
+        if let Some(sk) = key {
             builder = builder.secret_key(sk);
         }
-
         let endpoint = builder
             .bind()
             .await
@@ -871,15 +917,20 @@ impl MoteClient {
             }
         }
 
-        Ok(Self::start(endpoint, policy, config))
+        Ok(endpoint)
     }
 
     fn start(endpoint: Endpoint, policy: Policy, config: ClientConfig) -> Self {
         Self {
             dial: Mutex::new(()),
-            network: policy.watch(&endpoint),
+            binding: std::sync::RwLock::new(Arc::new(ClientBinding {
+                retiring: Default::default(),
+                network: policy.watch(&endpoint),
+                endpoint,
+            })),
             policy,
-            endpoint,
+            #[cfg(feature = "relay-lab")]
+            isolated: false,
             config,
             active_conn: std::sync::RwLock::new(None),
             ctrl_tx: RwLock::new(None),
@@ -889,20 +940,73 @@ impl MoteClient {
         }
     }
 
+    fn link(&self) -> Arc<ClientBinding> {
+        self.binding
+            .read()
+            .expect("client binding poisoned")
+            .clone()
+    }
+
+    async fn rebind(&self, key: SecretKey) -> Result<Endpoint, MoteError> {
+        #[cfg(feature = "relay-lab")]
+        if self.isolated {
+            let Policy::Private(map) = &self.policy else {
+                return Err(MoteError::Transport("invalid loopback policy".into()));
+            };
+            return relay_lab::isolated(key, map).await;
+        }
+        Self::bind_endpoint(&self.policy, &self.config, Some(key)).await
+    }
+
+    // iroh 1.7 merges a peer's past addresses with new ones. When the old
+    // relay still forwards in one direction, a new Initial can reach the
+    // host there first and strand the reply. Retire the old endpoint before
+    // binding the same identity. No second control owner or pairing token.
+    async fn reset_routes(&self, binding: &ClientBinding) -> Result<Arc<ClientBinding>, MoteError> {
+        let key = binding.endpoint.secret_key().clone();
+        #[cfg(feature = "relay-lab")]
+        let started = std::time::Instant::now();
+        // The old control connection has already closed. Let iroh finish
+        // draining its CLOSE packets even if the dial is cancelled. Never
+        // cancel close() itself or wait a full loss timeout on a dead path.
+        if binding.retiring.set(()).is_ok() {
+            let old = binding.endpoint.clone();
+            let mut cleanup = tokio::spawn(async move { old.close().await });
+            binding.endpoint.closed().await; // iroh has begun shutdown
+            let _ = tokio::time::timeout(Duration::from_millis(160), &mut cleanup).await;
+        } else {
+            binding.endpoint.closed().await;
+        }
+        let endpoint = self.rebind(key).await?;
+        #[cfg(feature = "relay-lab")]
+        if self.isolated {
+            println!("session reset_ms={}", started.elapsed().as_millis());
+        }
+        let link = Arc::new(ClientBinding {
+            retiring: Default::default(),
+            network: self
+                .policy
+                .watch_with_signal(&endpoint, binding.network.changed.clone()),
+            endpoint,
+        });
+        *self.binding.write().expect("client binding poisoned") = link.clone();
+        Ok(link)
+    }
+
     pub fn endpoint_id(&self) -> EndpointId {
-        self.endpoint.id()
+        self.link().endpoint.id()
     }
 
     pub fn active_connection_path_sync(&self) -> ConnectionPathInfo {
         let mut snapshot = self.active_conn.read().ok()
             .and_then(|guard| guard.as_ref().map(Monitored::snapshot))
             .unwrap_or_else(|| ConnectionPathInfo { detail: "Disconnected".into(), ..Default::default() });
-        snapshot.relay_online = relay::online(&self.endpoint);
+        snapshot.relay_online = relay::online(&self.link().endpoint);
         snapshot
     }
 
     pub fn network_signal(&self) -> Arc<tokio::sync::Notify> {
-        self.network.changed.clone()
+        self.link().network.changed.clone()
     }
 
     pub async fn active_connection_path(&self) -> ConnectionPathInfo {
@@ -919,6 +1023,10 @@ impl MoteClient {
             MoteError::Transport("connection attempt already in progress".into())
         })?;
         let mut addr = self.policy.destination(addr);
+        let mut link = self.link();
+        let mut options = iroh::endpoint::ConnectOptions::default();
+        // Retry a cancelled or unsuccessful endpoint replacement as well.
+        let mut reset = link.retiring.get().is_some() || link.endpoint.is_closed();
         // Abort any stale tasks from a prior connection before re-dialing.
         for h in self.tasks.lock().await.drain(..) {
             h.abort();
@@ -927,25 +1035,41 @@ impl MoteClient {
         *self.sem_tx.write().await = None;
         let previous = self.active_conn.write().ok().and_then(|mut c| c.take());
         if let Some(previous) = previous {
-            // Keep the endpoint and its registered relay, never the control streams.
-            if previous.conn.remote_id() == addr.id && pairing_token.is_none()
-                && previous.conn.close_reason().is_some() {
-                self.policy.include_online_relay(&self.endpoint, &mut addr);
+            // Ordinary outages can reuse registration. Only a confirmed silent
+            // failure on this same peer invalidates the route cache.
+            if previous.conn.remote_id() == addr.id
+                && pairing_token.is_none()
+                && previous.conn.close_reason().is_some()
+            {
+                self.policy.include_online_relay(&link.endpoint, &mut addr);
+                if let Some(retry) = previous.retry.get() {
+                    options = retry.options();
+                    if let Some(bad) = &retry.stale {
+                        self.policy.retry_after_silence(&mut addr, bad);
+                        reset = true;
+                    }
+                }
             }
             previous.conn.close(0u32.into(), b"client reconnect");
+        }
+        if reset {
+            link = self.reset_routes(&link).await?;
         }
 
         // Endpoint::bind already started relay registration. Never serialize it
         // ahead of known direct/relay candidates. Keep the short discovery
         // head start for a bare identity. One QUIC dial and one pairing attempt.
         if self.config.enable_relay && addr.is_empty() {
-            let _ = tokio::time::timeout(Duration::from_millis(1500), self.endpoint.online()).await;
+            let _ = tokio::time::timeout(Duration::from_millis(1500), link.endpoint.online()).await;
         }
 
-        let conn = tokio::time::timeout(
-            Duration::from_secs(12),
-            self.endpoint.connect(addr, MOTE_ALPN),
-        )
+        let conn = tokio::time::timeout(Duration::from_secs(12), async {
+            let dialing = link
+                .endpoint
+                .connect_with_opts(addr, MOTE_ALPN, options)
+                .await?;
+            Ok::<_, iroh::endpoint::ConnectError>(dialing.await?)
+        })
         .await
         .map_err(|_| MoteError::Transport("connection timed out after 12s".into()))?
         .map_err(|e| MoteError::Transport(format!("connect to host: {e}")))?;
@@ -1019,8 +1143,10 @@ impl MoteClient {
         let (sem_tx, mut sem_rx) = mpsc::channel::<SemanticMessage>(256);
         let (event_tx, event_rx) = mpsc::channel::<ClientEvent>(256);
 
+        let monitor = Monitored::new(conn.clone());
+        let retry = monitor.retry.clone();
         if let Ok(mut c) = self.active_conn.write() {
-            *c = Some(Monitored::new(conn.clone()));
+            *c = Some(monitor);
         }
         *self.ctrl_tx.write().await = Some(ctrl_tx);
         *self.sem_tx.write().await = Some(sem_tx);
@@ -1051,7 +1177,7 @@ impl MoteClient {
         }));
 
         let ev_c = event_tx.clone();
-        let failover = self.policy.alternatives().map(|map| (self.endpoint.clone(), map));
+        let failover = link.network.failover.clone();
         let control_conn = conn.clone();
         handles.push(tokio::spawn(async move {
             let receive = async {
@@ -1064,8 +1190,13 @@ impl MoteClient {
             // Exactly one terminal event per connection. Closing does not start
             // a new control session. Its owner first revokes pending input.
             let reason = tokio::select! {
-                _ = receive => "control stream closed",
-                _ = relay::failed_route(failover, &control_conn, Some(&ev_c)) => {
+                _ = receive => match control_conn.close_reason() {
+                    Some(iroh::endpoint::ConnectionError::ApplicationClosed(app))
+                        if app.reason.as_ref() == b"relay failover" => "relay failover",
+                    _ => "control stream closed",
+                },
+                hint = relay::failed_route(failover, &control_conn, Some(&ev_c)) => {
+                    let _ = retry.set(hint);
                     // iroh selects a path per peer. Wait for its old path
                     // watcher to retire before the owner reuses this endpoint.
                     use tokio_stream::StreamExt;
@@ -1167,7 +1298,7 @@ impl MoteClient {
         for h in self.tasks.lock().await.drain(..) {
             h.abort();
         }
-        self.endpoint.close().await;
+        self.link().endpoint.close().await;
     }
 }
 
@@ -1178,6 +1309,80 @@ mod relay_lab;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn revocation_during_registration_cancels_previously_trusted_reconnect() {
+        let phone = MoteClient::bind(ClientConfig {
+            enable_relay: false, enable_mdns: false, ..ClientConfig::default()
+        }).await.unwrap();
+        let mut store = TrustedPeerStore::in_memory();
+        let id = phone.endpoint_id();
+        store.trust(id, "test".into()).unwrap();
+        let (host, mut events) = MoteHost::bind(HostConfig {
+            enable_relay: false, enable_mdns: false, ..HostConfig::default()
+        }, store).await.unwrap();
+        let addr = host.create_pairing_ticket(60).await.endpoint_addr;
+        tokio::time::timeout(Duration::from_secs(8), async {
+            // Hold registration until the client has already received HelloAck.
+            let gate = host.active_session.write().await;
+            let (_, mut replies) = phone.connect(addr, None).await.unwrap();
+            assert!(host.revoke_peer(&id).await.unwrap());
+            drop(gate);
+            loop {
+                tokio::select! {
+                    event = events.recv() => panic!("unexpected registration: {event:?}"),
+                    reply = replies.recv() => match reply {
+                        Some(ClientEvent::Disconnected { .. }) => break,
+                        Some(_) => continue,
+                        None => panic!("missing disconnect"),
+                    }
+                }
+            }
+            assert!(host.active_session.read().await.is_none());
+            assert!(events.try_recv().is_err());
+        }).await.unwrap();
+        phone.shutdown().await;
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn revocation_is_ordered_with_registration_and_scoped_to_one_peer() {
+        let (host, mut events) = MoteHost::bind(HostConfig {
+            enable_relay: false, enable_mdns: false, ..HostConfig::default()
+        }, TrustedPeerStore::in_memory()).await.unwrap();
+        let phone = MoteClient::bind(ClientConfig {
+            enable_relay: false, enable_mdns: false, ..ClientConfig::default()
+        }).await.unwrap();
+        let id = phone.endpoint_id();
+        let other = SecretKey::generate().public();
+        let ticket = host.create_pairing_ticket(60).await;
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let (_, _rx) = phone.connect(ticket.endpoint_addr, Some(ticket.pairing_token)).await.unwrap();
+            let session = loop {
+                if let HostEvent::ClientConnected { peer_id, session_id, .. } = events.recv().await.unwrap() {
+                    assert_eq!(peer_id, id);
+                    break session_id;
+                }
+            };
+            host.trusted_peers.write().await.trust(other, "offline".into()).unwrap();
+            assert!(host.revoke_peer(&other).await.unwrap());
+            assert!(host.is_active_session(session));
+            assert!(host.try_send_clipboard(session + 1, Default::default()).is_err());
+            assert!(host.try_send_clipboard(session, Default::default()).is_ok());
+            assert!(host.revoke_peer(&id).await.unwrap());
+            loop {
+                if let HostEvent::ClientDisconnected { peer_id, .. } = events.recv().await.unwrap() {
+                    assert_eq!(peer_id, id);
+                    break;
+                }
+            }
+            assert!(!host.is_active_session(session));
+            assert!(!host.trusted_peers.read().await.is_trusted(&id));
+            assert!(!host.revoke_peer(&id).await.unwrap());
+        }).await.unwrap();
+        phone.shutdown().await;
+        host.shutdown().await;
+    }
 
     #[tokio::test]
     async fn known_ip_dials_without_relay_readiness_and_pairs_once() {
@@ -1193,7 +1398,11 @@ mod tests {
         phone.config.enable_relay = true;
         let addr = ticket.endpoint_addr;
         assert!(!addr.is_empty());
-        assert!(tokio::time::timeout(Duration::from_millis(30), phone.endpoint.online()).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), phone.link().endpoint.online())
+                .await
+                .is_err()
+        );
         let start = tokio::time::Instant::now();
         let (_, _rx) = tokio::time::timeout(
             Duration::from_millis(1400), phone.connect(addr.clone(), Some(ticket.pairing_token))

@@ -9,7 +9,7 @@ use iroh::{
 };
 use mote_core::relay::NetworkWatch;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::Ipv4Addr,
     sync::{
         Arc, Mutex,
@@ -27,13 +27,33 @@ use tokio::{
 use tokio_websockets::{Limits, Message, ServerBuilder};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
-type Peers = Arc<Mutex<HashMap<PublicKey, mpsc::Sender<Message>>>>;
+type Peers = Arc<Mutex<RelayState>>;
 const ALPN: &[u8] = b"mote-network-lab";
+
+#[derive(Default)]
+struct RelayState {
+    sockets: HashMap<PublicKey, mpsc::Sender<(PublicKey, Message)>>,
+    blocked: HashSet<PublicKey>,
+    muted: HashSet<PublicKey>,
+    dropped: usize,
+    probe_paused: bool,
+}
+
+impl RelayState {
+    fn discard(&mut self, source: PublicKey) -> bool {
+        if self.muted.contains(&source) {
+            self.dropped += 1;
+            return true;
+        }
+        self.blocked.contains(&source)
+    }
+}
 
 struct Relay {
     url: RelayUrl,
     switches: mpsc::Sender<(bool, oneshot::Sender<()>)>,
     forwarded: Arc<AtomicUsize>,
+    peers: Peers,
 }
 
 impl Relay {
@@ -45,11 +65,12 @@ impl Relay {
             url,
             switches,
             forwarded: Arc::default(),
+            peers: Peers::default(),
         };
         let canonical = relay.url.signature_canonical().unwrap();
         let forwarded = relay.forwarded.clone();
+        let peers = relay.peers.clone();
         tokio::spawn(async move {
-            let peers = Peers::default();
             let mut running = false;
             let mut jobs = JoinSet::new();
             loop {
@@ -57,7 +78,7 @@ impl Relay {
                     request = updates.recv() => {
                         let Some((on, ack)) = request else { break };
                         jobs.shutdown().await;
-                        peers.lock().unwrap().clear();
+                        peers.lock().unwrap().sockets.clear();
                         running = on;
                         let _ = ack.send(());
                     }
@@ -83,6 +104,25 @@ impl Relay {
     fn count(&self) -> usize {
         self.forwarded.load(Ordering::Relaxed)
     }
+
+    fn block(&self, peer: PublicKey) {
+        let mut state = self.peers.lock().unwrap();
+        state.blocked.insert(peer);
+        // Dropping the sole sender wakes this socket's receive loop.
+        state.sockets.remove(&peer);
+    }
+
+    fn mute(&self, senders: &[PublicKey]) {
+        self.peers.lock().unwrap().muted = senders.iter().copied().collect();
+    }
+
+    fn dropped(&self) -> usize {
+        self.peers.lock().unwrap().dropped
+    }
+
+    fn probe_paused(&self, paused: bool) {
+        self.peers.lock().unwrap().probe_paused = paused;
+    }
 }
 
 async fn serve(
@@ -102,6 +142,9 @@ async fn serve(
     })
     .await??;
     if req.starts_with(b"GET /ping ") {
+        if peers.lock().unwrap().probe_paused {
+            return Ok(());
+        }
         // Consume probe headers before closing the connection, avoiding TCP resets.
         timeout(Duration::from_secs(2), async {
             let mut headers = Vec::new();
@@ -160,13 +203,25 @@ async fn serve(
         &Signature::from_bytes(response[34..].try_into()?),
     )?;
     let (sender, mut queue) = mpsc::channel(128);
-    peers.lock().unwrap().insert(id, sender);
+    {
+        let mut state = peers.lock().unwrap();
+        if state.blocked.contains(&id) {
+            return Ok(());
+        }
+        state.sockets.insert(id, sender);
+    }
     ws.send(Message::binary(vec![2])).await?; // ServerConfirmsAuth
 
     loop {
         tokio::select! {
             outbound = queue.recv() => match outbound {
-                Some(message) => {
+                Some((source, message)) => {
+                    // Drop packets that were queued just before fault injection.
+                    {
+                        let mut state = peers.lock().unwrap();
+                        if state.blocked.contains(&id) { break; }
+                        if state.discard(source) { continue; }
+                    }
                     ws.send(message).await?;
                     forwarded.fetch_add(1, Ordering::Relaxed);
                 }
@@ -174,6 +229,7 @@ async fn serve(
             },
             incoming = ws.next() => {
                 let Some(payload) = incoming.transpose()? else { break; };
+                if peers.lock().unwrap().blocked.contains(&id) { break; }
                 if !payload.is_binary() { break; }
                 let mut frame = payload.into_payload().to_vec();
                 match frame.first() {
@@ -186,8 +242,10 @@ async fn serve(
                         if dest == id || !allowed.contains(&dest) { return Err("unexpected peer".into()); }
                         frame[0] += 2; // ClientToRelayDatagram[Batch] -> RelayToClientDatagram[Batch]
                         frame[1..33].copy_from_slice(id.as_bytes());
-                        if let Some(to) = peers.lock().unwrap().get(&dest) {
-                            let _ = to.try_send(Message::binary(frame));
+                        let mut state = peers.lock().unwrap();
+                        if state.discard(id) { continue; }
+                        if let Some(to) = state.sockets.get(&dest) {
+                            let _ = to.try_send((id, Message::binary(frame)));
                         }
                     }
                     _ => return Err("unsupported frame".into())
@@ -514,9 +572,9 @@ async fn main() -> Result<()> {
         None => Mode::Refresh,
         Some("--notify-only") => Mode::NotifyOnly,
         Some("--legacy-watch") => Mode::Watch,
-        Some("--session" | "--watch") => return session::exercise().await,
-        Some("--session-blackout") => return session::blackout().await,
-        Some("--session-bounce") => return session::bounce().await,
+        Some(mode) if mode == "--watch" || mode.starts_with("--session") => {
+            return session::exercise(mode).await;
+        }
         Some("--compare") => return timeout(Duration::from_secs(90), compare()).await?,
         _ => return Err("unknown mode".into()),
     };

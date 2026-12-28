@@ -264,6 +264,87 @@ enum WindowMemoryTests {
         precondition(live.camera(for: narrowView) == .init())
         precondition(live.camera(for: wideView) == zoom)
 
+        // Manual visit to the right inspector from a zoomed lower pane.
+        // Closing it widens the document and renumbers the terminal. The
+        // same path must work on the local crop and on a new detail stream.
+        let narrowStack = expanded + [smaller]
+        let inspectorView = Viewport(window: first, pane: side)
+        var visit = WindowMemory()
+        visit.confirm(wideView)
+        visit.confirm(terminal)
+        visit.saveCamera(zoom, for: terminal)
+        precondition(visit.reflow(first, active: 3, from: stacked, to: narrowStack) == 3)
+        precondition(visit.inspectorVisit(from: target, origin: nil, to: 1, in: narrowStack) == nil)
+        visit.confirm(target)
+        guard let source = visit.inspectorVisit(from: target, origin: nil, to: 1, in: narrowStack) else {
+            fatalError("expected a unique inspector with a confirmed terminal source")
+        }
+        precondition(source.origin == target)
+        precondition(visit.closeInspector(source, in: first, from: narrowStack, to: stacked) == nil) // not presented yet
+        for invalid in [narrowStack + [side], narrowStack + [smaller], narrowStack + [narrow],
+                        narrowStack + [manual], [left, side, smaller], [narrow, side, left, different]] {
+            precondition(visit.inspectorVisit(from: target, origin: nil, to: 1, in: invalid) == nil)
+        }
+        for i in [-1, 0, 2, 3, 4, 249] {
+            precondition(visit.inspectorVisit(from: target, origin: nil, to: i, in: narrowStack) == nil)
+        }
+        for role in ["unknown", "input_area", "sub_top", "sub_bottom"] {
+            let malformed = area(role, 0.2, 0.64)
+            let orphan = Viewport(window: first, pane: malformed)
+            var unrelated = WindowMemory()
+            unrelated.confirm(orphan)
+            precondition(unrelated.inspectorVisit(from: orphan, origin: nil, to: 1, in: [malformed, side]) == nil)
+        }
+        visit.confirm(inspectorView)
+        // A pure resolution change confirms the same visit twice.
+        var detailStream = visit
+        detailStream.confirm(inspectorView)
+        precondition(detailStream.closeInspector(source, in: first, from: narrowStack, to: narrowStack) == nil)
+        for otherWindow in [remote, replacement, sibling] {
+            precondition(detailStream.closeInspector(source, in: otherWindow, from: narrowStack, to: stacked) == nil)
+        }
+        for invalid in [stacked + [lower], stacked + [smaller], stacked + [main],
+                        stacked + [manual], base, [left, main, different], [left, lower]] {
+            precondition(detailStream.closeInspector(source, in: first, from: narrowStack, to: invalid) == nil)
+        }
+        // Two individually different old panes can converge on the same new one.
+        let otherLower = resized(CGRect(x: 0.2, y: 0.5, width: 0.4, height: 0.5))
+        let between = resized(CGRect(x: 0.2, y: 0.5, width: 0.52, height: 0.5))
+        let previousPair = narrowStack + [otherLower]
+        let merged = [left, narrow, between]
+        precondition(source.isValid(in: previousPair) && source.isValid(in: merged))
+        precondition(detailStream.closeInspector(source, in: first, from: previousPair, to: merged) == nil)
+        precondition(detailStream.closeInspector(source, in: first, from: narrowStack, to: stacked) == 3)
+        precondition(detailStream.camera(for: terminal) == zoom)
+        detailStream.confirm(terminal)
+        precondition(detailStream.backTarget(from: terminal, in: stacked, wholeAvailable: true) == 1)
+        // Local reflow updates the breadcrumb before the return is confirmed.
+        precondition(visit.reflow(first, active: 1, from: narrowStack, to: stacked) == nil)
+        precondition(visit.closeInspector(source, in: first, from: narrowStack, to: stacked) == 3)
+        visit.confirm(terminal)
+        precondition(visit.camera(for: terminal) == zoom)
+        precondition(visit.backTarget(from: terminal, in: stacked, wholeAvailable: true) == 1)
+        precondition(visit.closeInspector(source, in: first, from: narrowStack, to: stacked) == nil)
+        // Explicit movement, an unconfirmed Back or a stale owner wins.
+        for movedTo in [directory, wideView, Viewport(window: first, pane: .entire), Viewport(window: replacement, pane: side)] {
+            var away = detailStream
+            away.confirm(inspectorView)
+            away.confirm(movedTo)
+            precondition(away.closeInspector(source, in: first, from: narrowStack, to: stacked) == nil)
+        }
+        var followed = WindowMemory()
+        followed.confirm(directory)
+        followed.confirm(narrowView)
+        guard let followedSource = followed.inspectorVisit(from: narrowView, origin: directory,
+                                                           to: 1, in: expanded) else { fatalError() }
+        followed.confirm(inspectorView)
+        var leaving = followed
+        precondition(leaving.goBack(from: inspectorView, in: expanded, wholeAvailable: true) == 0)
+        precondition(leaving.closeInspector(followedSource, in: first, from: expanded, to: base) == nil)
+        precondition(followed.closeInspector(followedSource, in: first, from: expanded, to: base) == 0)
+        followed.confirm(directory)
+        precondition(followed.backTarget(from: directory, in: base, wholeAvailable: true) == 249)
+
         // A delayed gesture for the old pane must not overwrite its camera.
         let whole = Viewport(window: first, pane: .whole)
         memory.confirm(whole)

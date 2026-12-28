@@ -36,7 +36,11 @@ struct PaneLayoutDraft {
         if columns.indices.contains(i) { selected = i }
     }
 
-    mutating func makeDefault() { preferred = selected }
+    /// Picking or moving a divider never changes the next launch target.
+    mutating func makeDefault(_ index: Int? = nil) {
+        let next = index ?? selected
+        if columns.indices.contains(next) { preferred = next }
+    }
 
     var canSplit: Bool { columns.count < 6 && width(selected) >= 0.199999 }
 

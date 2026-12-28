@@ -41,12 +41,28 @@ def main():
     modes.add_argument("--compare", action="store_true", help="alternate loopback IP and relay paths")
     modes.add_argument("--legacy-watch", action="store_true", help="old raw QUIC harness with a 2 s post-registration wait")
     modes.add_argument("--notify-only", action="store_true", help="omit the relay map refresh")
-    modes.add_argument("--session", "--watch", action="store_true", help="verify authenticated Mote relay failover")
-    modes.add_argument("--session-bounce", action="store_true", help="restore the original relay after a brief loss")
-    modes.add_argument("--session-blackout", action="store_true", help="stop both relays for 850 ms, then allow B")
+    modes.add_argument("--session", "--watch", dest="session", action="store_const", const="--session",
+                       help="verify authenticated Mote relay failover")
+    for suffix, description in (
+        ("bounce", "restore the original relay after a brief loss"),
+        ("blackout", "stop both relays for 850 ms, then allow B"),
+        ("split", "exercise different home relays"),
+        ("phone", "interrupt the phone relay socket"),
+        ("host", "interrupt the host relay socket"),
+        ("silent", "silently drop forwarded traffic in both directions"),
+        ("up", "silently drop phone-to-host traffic"),
+        ("down", "silently drop host-to-phone traffic"),
+        ("idle", "drop all forwarded traffic during quiet reading"),
+        ("cycle", "recover a brief outage before a second sustained failure"),
+        ("spare", "lose the unselected home without dropping the active route"),
+        ("pause", "temporarily pause forwarded traffic"),
+        ("no-backup", "exercise loss without a backup relay"),
+    ):
+        flag = f"--session-{suffix}"
+        modes.add_argument(flag, dest="session", action="store_const", const=flag, help=description)
     parser.add_argument("--runs", type=int, default=1, help="independent session trials, with all failures counted")
     args = parser.parse_args()
-    if args.runs < 1 or (args.runs > 1 and not (args.session or args.session_bounce or args.session_blackout)):
+    if args.runs < 1 or (args.runs > 1 and not args.session):
         parser.error("--runs needs a positive count and repeats only Mote session tests")
     here = Path(__file__).resolve().parent
     repo = here.parent.parent
@@ -85,9 +101,8 @@ name = "mote-relay-loopback"
 path = "relay.rs"
 """, encoding="utf-8")
         command = ["cargo", "run", "--offline", "--quiet", "-j", "2"]
-        if args.session or args.session_bounce or args.session_blackout:
-            mode = "--session-bounce" if args.session_bounce else "--session-blackout" if args.session_blackout else "--session"
-            command += ["--", mode]
+        if args.session:
+            command += ["--", args.session]
         elif args.notify_only:
             command += ["--", "--notify-only"]
         elif args.legacy_watch:
@@ -102,7 +117,7 @@ path = "relay.rs"
         # Build once, then use a separate process and fresh keys for every trial.
         subprocess.run(["cargo", "build", "--offline", "--quiet", "-j", "2"], cwd=lab, env=env, check=True)
         binary = Path(env["CARGO_TARGET_DIR"]) / "debug" / "mote-relay-loopback"
-        return repeat(binary, mode, args.runs, lab, env)
+        return repeat(binary, args.session, args.runs, lab, env)
 
 
 if __name__ == "__main__":

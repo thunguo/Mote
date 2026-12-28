@@ -112,11 +112,14 @@ impl TrustedPeerStore {
     }
 
     pub fn revoke(&mut self, endpoint_id: &EndpointId) -> Result<bool, MoteError> {
-        let removed = self.peers.remove(endpoint_id).is_some();
-        if removed {
-            self.save()?;
+        let Some(removed) = self.peers.remove(endpoint_id) else {
+            return Ok(false);
+        };
+        if let Err(error) = self.save() {
+            self.peers.insert(*endpoint_id, removed);
+            return Err(error);
         }
-        Ok(removed)
+        Ok(true)
     }
 
     pub fn list(&self) -> Vec<TrustedPeer> {

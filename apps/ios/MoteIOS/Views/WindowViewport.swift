@@ -22,6 +22,14 @@ struct WindowViewport {
         visible = CGRect(x: origin(center.x, w), y: origin(center.y, h), width: w, height: h)
     }
 
+    /// A proportional resize can leave the normalized crop unchanged.
+    /// Match the physical drawable as well, using the layer's rounding.
+    static func pixels(_ size: CGSize, scale: CGFloat) -> CGSize? {
+        let w = (size.width * scale).rounded(), h = (size.height * scale).rounded()
+        guard scale > 0, w.isFinite, h.isFinite, w > 1, h > 1 else { return nil }
+        return CGSize(width: w, height: h)
+    }
+
     func streamPoint(_ point: CGPoint) -> CGPoint? {
         guard !coverage.isEmpty, canvas.contains(point) else { return nil }
         let x = visible.minX + (point.x - canvas.minX) * visible.width / canvas.width
@@ -60,6 +68,14 @@ struct WindowViewport {
 }
 
 enum KeyboardCanvas {
+    /// Restore as soon as the *known* expanded bounds come back. Ignore
+    /// intermediate keyboard heights, including a partially collapsed bar.
+    static func restored(available: CGSize, before: CGSize?, typing: CGSize) -> Bool {
+        guard available.width == typing.width else { return true } // rotation
+        guard let before, before.width == available.width, before.height > typing.height else { return false }
+        return abs(available.height - before.height) < 0.5
+    }
+
     static func size(available: CGSize, editing: Bool, previous: CGSize?) -> CGSize {
         guard !editing, let previous, previous.width == available.width,
               previous.height > 1, previous.height < available.height else { return available }

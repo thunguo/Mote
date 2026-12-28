@@ -70,6 +70,7 @@ message ControlMessage {
     SessionStatus session_status = 14;
     Ping ping = 15;
     Pong pong = 16;
+    ClipboardSubscription clipboard_subscription = 17;
   }
 }
 
@@ -140,6 +141,12 @@ message ToggleAudio {
 
 message RequestUnlock {
   string password = 1;
+}
+
+// Client opt-in for new host clipboard changes on this connection only.
+// Explicit user-initiated paste in the opposite direction stays independent.
+message ClipboardSubscription {
+  bool enabled = 1;
 }
 
 message ClipboardSync {

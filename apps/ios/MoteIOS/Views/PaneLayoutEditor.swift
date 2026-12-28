@@ -4,19 +4,14 @@ import SwiftUI
 private extension PaneLayoutDraft {
     init(_ initial: FfiWindowLayoutMetaState, selection: Int?) {
         let panes = initial.panes
-        let indices = panes.indices.filter {
-            panes[$0].parentIndex == -1 && panes[$0].role != "rail_drawer"
-        }.sorted { panes[$0].boundsNorm.x < panes[$1].boundsNorm.x }
+        let indices = initial.columnIndices
         let columns = indices.map { i -> Column in
             let bounds = panes[i].boundsNorm
             let bottom = panes.first { $0.parentIndex == i && $0.role == "sub_bottom" }
             let split = Self.rowFraction(bottomY: bottom?.boundsNorm.y ?? 0, contentTop: initial.contentTop)
             return Column(end: bounds.x + bounds.width, split: split)
         }
-        var active = selection ?? Int(initial.activeMode)
-        if panes.indices.contains(active), panes[active].parentIndex >= 0 {
-            active = Int(panes[active].parentIndex)
-        }
+        let active = initial.parentColumn(selection ?? Int(initial.activeMode))
         self.init(columns: columns, preferred: indices.firstIndex(of: Int(initial.preferredColumn)) ?? 0,
                   selected: indices.firstIndex(of: active))
     }
@@ -66,7 +61,7 @@ struct PaneLayoutEditor: View {
                             Text(session.activeWindowSummary?.appName ?? L10n.adjustLayout)
                                 .font(.title2.bold()).foregroundStyle(MoteUI.ink)
                                 .padding(.horizontal, 20)
-                            Text(L10n.t("拖动分界线，轻点选择默认区域", "Drag dividers. Tap to choose the default area."))
+                            Text(L10n.t("拖动分界线，轻点选择要调整的栏。", "Drag dividers. Tap a column to edit it."))
                                 .font(.subheadline).foregroundStyle(MoteUI.secondary).padding(.horizontal, 20)
                             preview.padding(.vertical, 24)
                             commands
@@ -153,7 +148,6 @@ struct PaneLayoutEditor: View {
         let width = CGFloat(draft.width(i)) * size.width
         return Button {
             draft.select(i)
-            draft.makeDefault()
         } label: {
             Rectangle()
                 .fill(selected ? Color.clear : MoteUI.navy.opacity(0.24))
@@ -182,7 +176,7 @@ struct PaneLayoutEditor: View {
             .frame(width: row ? width : 2, height: row ? 2 : size.height)
             .overlay {
                 Capsule().fill(MoteUI.blue)
-                    .frame(width: row ? 44 : 20, height: row ? 20 : 44)
+                    .frame(width: row ? min(width, 44) : 20, height: row ? 20 : 44)
                     .overlay {
                         Capsule().fill(.white).frame(width: row ? 14 : 4, height: row ? 4 : 14)
                     }
@@ -203,7 +197,6 @@ struct PaneLayoutEditor: View {
             .onTapGesture(coordinateSpace: .named("panePreview")) { point in
                 let fraction = Float(point.x / max(1, size.width))
                 draft.select(draft.columns.firstIndex { $0.end >= fraction } ?? draft.columns.count - 1)
-                draft.makeDefault()
             }
             .position(x: x, y: y)
             .accessibilityElement()
@@ -214,27 +207,68 @@ struct PaneLayoutEditor: View {
             }
     }
 
+    private func columnMenu(title: String, index: Int, choose: @escaping (Int) -> Void) -> some View {
+        Menu {
+            ForEach(draft.columns.indices, id: \.self) { i in
+                Button(L10n.t("第 \(i + 1) 栏", "Column \(i + 1)")) { choose(i) }
+            }
+        } label: {
+            HStack(spacing: 10) {
+                Text(title).foregroundStyle(MoteUI.secondary)
+                Spacer()
+                Text(L10n.t("第 \(index + 1) 栏", "Column \(index + 1)"))
+                    .foregroundStyle(MoteUI.ink).fontWeight(.semibold)
+                Image(systemName: "chevron.down").font(.caption).foregroundStyle(MoteUI.secondary)
+            }
+            .font(.callout)
+            .padding(.horizontal, 16).frame(minHeight: 53)
+            .background(MoteUI.surface, in: RoundedRectangle(cornerRadius: 16))
+        }
+    }
+
+    private func nudge(_ title: String, fraction: Float, range: ClosedRange<Float>,
+                       move: @escaping (Float) -> Void) -> some View {
+        HStack {
+            Text(title).foregroundStyle(MoteUI.secondary)
+            Spacer()
+            Text(fraction.formatted(.percent.precision(.fractionLength(0)))).monospacedDigit()
+            Stepper(title, onIncrement: {
+                move(min(range.upperBound, fraction + 0.01))
+            }, onDecrement: {
+                move(max(range.lowerBound, fraction - 0.01))
+            })
+            .labelsHidden().frame(minHeight: 44)
+            .accessibilityValue(fraction.formatted(.percent.precision(.fractionLength(0))))
+        }
+        .font(.subheadline)
+    }
+
     private var commands: some View {
-        let split = draft.columns[draft.selected].split > 0
-        return VStack(alignment: .leading, spacing: 14) {
-            Text(L10n.t("默认区域", "Default Area"))
-                .font(.subheadline.weight(.semibold)).foregroundStyle(MoteUI.secondary)
-            Menu {
-                ForEach(draft.columns.indices, id: \.self) { index in
-                    Button(L10n.t("第 \(index + 1) 栏", "Column \(index + 1)")) {
-                        draft.select(index)
-                        draft.makeDefault()
+        let index = draft.selected
+        let split = draft.columns[index].split > 0
+        return VStack(alignment: .leading, spacing: 12) {
+            // A 10% column can be narrower than a divider's hit area.
+            // Provide full-size controls independent of the preview scale.
+            columnMenu(title: L10n.t("正在调整", "Editing"), index: index) { draft.select($0) }
+            if draft.columns.count > 1 || split {
+                DisclosureGroup(L10n.t("微调分界线", "Fine-tune dividers")) {
+                    if index > 0 {
+                        nudge(L10n.t("左边界", "Left edge"), fraction: draft.start(index), range: 0.1...0.9) {
+                            draft.moveEdge(index - 1, to: $0)
+                        }
+                    }
+                    if index + 1 < draft.columns.count {
+                        nudge(L10n.t("右边界", "Right edge"), fraction: draft.columns[index].end, range: 0.1...0.9) {
+                            draft.moveEdge(index, to: $0)
+                        }
+                    }
+                    if split {
+                        nudge(L10n.t("上下分界", "Row divider"), fraction: draft.columns[index].split, range: 0.1...0.9) {
+                            draft.moveRow(index, to: $0)
+                        }
                     }
                 }
-            } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: "rectangle.split.3x1").foregroundStyle(MoteUI.blue)
-                    Text(L10n.t("第 \(draft.preferred + 1) 栏", "Column \(draft.preferred + 1)"))
-                        .foregroundStyle(MoteUI.ink).font(.callout.weight(.semibold))
-                    Spacer()
-                    Image(systemName: "chevron.down").font(.caption).foregroundStyle(MoteUI.secondary)
-                }
-                .padding(.horizontal, 16).frame(minHeight: 53)
+                .padding(.horizontal, 16).frame(minHeight: 44)
                 .background(MoteUI.surface, in: RoundedRectangle(cornerRadius: 16))
             }
             HStack(spacing: 10) {
@@ -252,6 +286,9 @@ struct PaneLayoutEditor: View {
                     }
                 } label: { command(L10n.t("合并", "Merge")) }
                 .disabled(draft.columns.count == 1)
+            }
+            columnMenu(title: L10n.t("下次默认打开", "Open by default"), index: draft.preferred) {
+                draft.makeDefault($0)
             }
         }
         .padding(.horizontal, 20)

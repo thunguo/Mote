@@ -49,7 +49,8 @@ public enum VisualColumnDetector {
         topBarHeight: CGFloat = 38.0,
         enableTextGuard: Bool = true,
         scrollCuts: [CGFloat] = [],
-        hasStructuralSplits: Bool = false
+        hasStructuralSplits: Bool = false,
+        onVisualSample: (@Sendable (Int) -> Void)? = nil
     ) async -> VisualDecompositionResult? {
         let tCap0 = CFAbsoluteTimeGetCurrent()
         guard let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false),
@@ -75,7 +76,8 @@ public enum VisualColumnDetector {
 
         return analyzeImage(cgImage, windowFrame: windowFrame, topBarHeight: topBarHeight,
                             enableTextGuard: enableTextGuard, scrollCuts: scrollCuts,
-                            hasStructuralSplits: hasStructuralSplits, captureMs: captureMs)
+                            hasStructuralSplits: hasStructuralSplits, captureMs: captureMs,
+                            onVisualSample: onVisualSample)
     }
 
     /// The same analysis can be replayed on a fixture without capturing a live window.
@@ -86,7 +88,8 @@ public enum VisualColumnDetector {
         enableTextGuard: Bool = true,
         scrollCuts: [CGFloat] = [],
         hasStructuralSplits: Bool = false,
-        captureMs: Double = 0
+        captureMs: Double = 0,
+        onVisualSample: (@Sendable (Int) -> Void)? = nil
     ) -> VisualDecompositionResult? {
         let tAna0 = CFAbsoluteTimeGetCurrent()
         let w = cgImage.width
@@ -108,6 +111,19 @@ public enum VisualColumnDetector {
         }
         ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
 
+        if let onVisualSample {
+            // Reuse only the buffer already needed for layout. One ephemeral
+            // process-local comparison value, never logged, saved or sent.
+            var token = Hasher()
+            for y in stride(from: 0, to: h, by: max(1, h / 48)) {
+                for x in stride(from: 0, to: w, by: max(1, w / 64)) {
+                    let i = y * bytesPerRow + x * 4
+                    token.combine(UInt16(rgba[i] >> 3) << 10
+                                  | UInt16(rgba[i + 1] >> 3) << 5 | UInt16(rgba[i + 2] >> 3))
+                }
+            }
+            onVisualSample(token.finalize())
+        }
         let topNorm = min(0.22, max(0.04, topBarHeight / max(1.0, windowFrame.height)))
         let rawSeams = analyzeVerticalSeams(rgba: rgba, width: w, height: h, yStartNorm: topNorm + 0.04, yEndNorm: 0.94)
 

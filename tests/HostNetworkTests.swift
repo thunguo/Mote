@@ -42,8 +42,55 @@ struct HostNetworkTests {
         precondition(HostRelaySettings(stored: config.stored, legacy: "old") == defaults)
         let invalid = HostRelaySettings(stored: ["mode": "42", "urls": "bad"], legacy: nil)
         precondition(invalid.mode == .privateOnly && invalid.addresses.isEmpty)
+        testHostControls()
         testAdaptivePacing()
         print("Mac path scope, relay settings, adaptive pacing and final frame delivery passed")
+    }
+
+    static func testHostControls() {
+        let builtIn = HostRelaySettings(stored: nil, legacy: nil)
+        var draft = builtIn
+        draft.urls = "https://unused.test"
+        precondition(!draft.differs(from: builtIn))
+        let saved = HostRelaySettings(stored: nil, legacy: "https://one.test,https://two.test")
+        draft.mode = .privateOnly
+        draft.urls = "  https://one.test,  \nhttps://two.test  "
+        precondition(!draft.differs(from: saved))
+        draft.urls = "https://new.test"
+        precondition(draft.differs(from: saved) && draft.canRestore(saved))
+        precondition(!draft.canRestore(builtIn))
+        draft.mode = .publicFallback
+        precondition(draft.canRestore(saved) && !saved.canRestore(draft))
+
+        let disconnect = HostDeviceAction(peerID: "A", sessionID: 14, revoke: false)
+        let revoke = HostDeviceAction(peerID: "A", sessionID: 14, revoke: true)
+        for action in [disconnect, revoke] {
+            precondition(action.matches(connectedPeer: "A", session: 14))
+            precondition(!action.matches(connectedPeer: nil, session: 0))
+            precondition(!action.matches(connectedPeer: "A", session: 15))
+            precondition(!action.matches(connectedPeer: "B", session: 14))
+        }
+        let offline = HostDeviceAction(peerID: "A", sessionID: nil, revoke: true)
+        precondition(offline.matches(connectedPeer: "B", session: 23))
+        precondition(!offline.matches(connectedPeer: "A", session: 15))
+        precondition(!HostDeviceAction(peerID: "A", sessionID: nil, revoke: false)
+            .matches(connectedPeer: nil, session: 0))
+
+        var curtain = HostCurtainState()
+        let start = curtain.request()
+        precondition(!curtain.enabled)
+        precondition(curtain.confirm(start, ids: [1, 2], failed: false) && curtain.enabled)
+        precondition(curtain.confirm(start, ids: [3], failed: false) && curtain.ids == [3])
+        let stop = curtain.request()
+        precondition(!curtain.confirm(start, ids: [1], failed: false))
+        precondition(curtain.confirm(stop, ids: [], failed: false) && !curtain.enabled)
+        let retry = curtain.request()
+        precondition(curtain.confirm(retry, ids: [1], failed: true))
+        precondition(!curtain.enabled && curtain.failed)
+        _ = curtain.reset()
+        precondition(!curtain.confirm(retry, ids: [1], failed: false))
+        precondition(!curtain.enabled && !curtain.failed)
+        print("Relay draft, private rollback, peer identity and curtain state passed")
     }
 
     static func testAdaptivePacing() {

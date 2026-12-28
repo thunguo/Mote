@@ -104,8 +104,74 @@ public struct HostRelaySettings: Sendable, Equatable {
         mode == .builtIn ? "" : urls.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Match the separators accepted by the relay bridge. Ignore harmless
+    /// whitespace and hidden custom URLs while using the built-in strategy.
+    public func differs(from saved: Self) -> Bool {
+        mode != saved.mode || entries != saved.entries
+    }
+
+    private var entries: [String] {
+        addresses.components(separatedBy: CharacterSet(charactersIn: ",\n"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    /// A failed switch to private-only must not silently start public relays.
+    public func canRestore(_ saved: Self) -> Bool {
+        mode != .privateOnly || saved.mode == .privateOnly
+    }
+
     public var stored: [String: String] {
         ["mode": String(mode.rawValue), "urls": addresses]
+    }
+}
+
+/// Confirm a specific pairing and, for a live action, a specific connection.
+/// Replacing a connection under the same display name invalidates the prompt.
+public struct HostDeviceAction: Sendable {
+    public let peerID: String
+    public let sessionID: UInt64?
+    public let revoke: Bool
+
+    public init(peerID: String, sessionID: UInt64?, revoke: Bool) {
+        self.peerID = peerID
+        self.sessionID = sessionID
+        self.revoke = revoke
+    }
+
+    public func matches(connectedPeer: String?, session: UInt64) -> Bool {
+        guard !peerID.isEmpty else { return false }
+        if let sessionID {
+            return peerID == connectedPeer && sessionID != 0 && sessionID == session
+        }
+        return revoke && peerID != connectedPeer
+    }
+}
+
+/// Kept under the session lock. AppKit results can return after a later tap,
+/// a peer replacement or teardown. No pending request is a positive result.
+struct HostCurtainState {
+    private(set) var revision: UInt64 = 0
+    private(set) var ids: Set<UInt32> = []
+    private(set) var failed = false
+    var enabled: Bool { !ids.isEmpty }
+
+    mutating func request() -> UInt64 {
+        revision &+= 1
+        return revision
+    }
+
+    mutating func reset() -> UInt64 {
+        ids.removeAll()
+        failed = false
+        return request()
+    }
+
+    mutating func confirm(_ ticket: UInt64, ids: Set<UInt32>, failed: Bool) -> Bool {
+        guard revision == ticket else { return false }
+        self.ids = failed ? [] : ids
+        self.failed = failed
+        return true
     }
 }
 

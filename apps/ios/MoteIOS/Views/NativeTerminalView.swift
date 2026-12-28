@@ -9,6 +9,7 @@ public struct NativeTerminalView: View {
     @State private var commandDraft = ""
     @State private var fontSize: CGFloat = 15
     @State private var showingTools = false
+    @State private var followsOutput = true
     @FocusState private var isInputFocused: Bool
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
@@ -46,13 +47,47 @@ public struct NativeTerminalView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 20)
                     .padding(.top, isInputFocused || verticalSizeClass == .compact ? 12 : 60)
+                    .background {
+                        GeometryReader { geometry in
+                            let viewport = geometry.bounds(of: .scrollView(axis: .vertical))
+                            Color.clear.onChange(of: viewport) { old, new in
+                                guard let old, let new, new.height > 0 else { return }
+                                let remaining = geometry.size.height - new.maxY
+                                if remaining < 8 || geometry.size.height <= new.height {
+                                    followsOutput = true
+                                } else if new.minY < old.minY && old.height == new.height {
+                                    // Scrolling back moves the viewport up. Appending output
+                                    // only changes the content size and mustn't cancel follow.
+                                    followsOutput = false
+                                }
+                            }
+                        }
+                    }
                 }
                 .scrollDismissesKeyboard(.interactively)
-                .onChange(of: session.terminalTranscript, initial: true) { _, _ in
-                    proxy.scrollTo("terminalEnd", anchor: .bottom)
+                .onChange(of: session.terminalTranscript, initial: true) { _, text in
+                    if text.isEmpty { followsOutput = true }
+                    if followsOutput { proxy.scrollTo("terminalEnd", anchor: .bottom) }
                 }
                 .onChange(of: isInputFocused) { _, focused in
-                    if focused { proxy.scrollTo("terminalEnd", anchor: .bottom) }
+                    if focused && followsOutput { proxy.scrollTo("terminalEnd", anchor: .bottom) }
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    if !followsOutput {
+                        Button {
+                            followsOutput = true
+                            proxy.scrollTo("terminalEnd", anchor: .bottom)
+                        } label: {
+                            Image(systemName: "arrow.down")
+                                .font(.headline)
+                                .foregroundStyle(terminalAccent)
+                                .frame(width: 44, height: 44)
+                                .background(MoteUI.command, in: Circle())
+                        }
+                        .accessibilityLabel(L10n.t("回到最新输出", "Jump to Latest Output"))
+                        .padding(.trailing, 20)
+                        .padding(.bottom, 8)
+                    }
                 }
             }
             if isInputFocused { controlKeys }
@@ -296,7 +331,7 @@ private struct TerminalOutput: View, Equatable {
             // Login shells provide text, not prompt metadata. Tint common zsh/bash
             // prompts, leaving the original characters and spacing untouched.
             let prefix = String(line.prefix(120))
-            if prefix.contains("% ") || prefix.contains("$ ") || prefix.hasPrefix("❯ ") {
+            if prefix.contains("% ") || prefix.contains("$ ") || prefix.contains("❯ ") {
                 row.foregroundColor = terminalAccent
             }
             output.append(row)

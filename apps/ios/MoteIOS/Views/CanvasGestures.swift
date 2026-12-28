@@ -62,6 +62,20 @@ struct CanvasPair {
     }
 }
 
+/// A contact is bound to the already presented view, not a frame number.
+/// Live video can advance without interrupting a scroll or precision press.
+struct CanvasTarget: Equatable {
+    let window: UInt32
+    let pane: Int
+    let stream: UInt64
+    let revision: UInt64
+    let generation: Int
+    let editing: Bool
+    let pixels: CGSize
+    let coverage: CGRect
+    let visible: CGRect
+}
+
 /// Keep one owner until all fingers lift. A brief two-finger tap is a right
 /// click only if it didn't take over an existing drag, loupe or braking touch.
 struct CanvasContact {
@@ -74,7 +88,22 @@ struct CanvasContact {
     private(set) var cancelled = false
     private(set) var adjusting = false
 
-    init(braking: Bool = false) { self.braking = braking }
+    private let target: CanvasTarget?
+
+    init(braking: Bool = false, target: CanvasTarget? = nil) {
+        self.braking = braking
+        self.target = target
+    }
+
+    /// A press on a pending drawable cannot become a click when it catches up.
+    /// Even a temporary mismatch ends this contact permanently.
+    mutating func validate(_ current: CanvasTarget?) -> Bool {
+        guard !cancelled, let target, target == current else {
+            cancel()
+            return false
+        }
+        return true
+    }
 
     var acceptsSingle: Bool { !multiple && !cancelled && single != .interrupted }
     var acceptsDrag: Bool { acceptsSingle && single != .hold }
@@ -123,6 +152,7 @@ final class CanvasScroll {
     private enum Axis { case horizontal, vertical, both }
     private var axis: Axis
     private var turn: CGFloat = 0
+    private var candidate: Axis?
     private var remainder = CGPoint.zero
     private var direction = CGPoint.zero
 
@@ -141,23 +171,27 @@ final class CanvasScroll {
     }
 
     func pixels(for movement: CGPoint) -> CGPoint {
-        // A spreadsheet drag can turn a corner without a lift. Require a
-        // sustained, predominantly sideways movement in phone points.
-        // Never replay the suppressed jitter or fling on the abandoned axis.
-        if axis != .both {
-            let cross = axis == .vertical ? movement.x : movement.y
-            let along = axis == .vertical ? movement.y : movement.x
-            if abs(cross) > abs(along) * 2.5 {
-                turn = cross * turn < 0 ? cross : turn + cross
-                if abs(turn) >= 12 {
-                    axis = axis == .vertical ? .horizontal : .vertical
-                    turn = 0
-                    direction = .zero
-                    remainder = .zero
-                }
-            } else if movement != .zero {
+        // A diagonal start can settle into a list, and a table can turn a
+        // corner. Accumulate point distances, independent of refresh rate.
+        // Small off-axis samples erode evidence without losing a whole turn.
+        let dx = abs(movement.x), dy = abs(movement.y)
+        let dominant: Axis? = dx > 2.5 * dy ? .horizontal : dy > 2.5 * dx ? .vertical : nil
+        if let dominant, dominant != axis {
+            let distance = dominant == .horizontal ? movement.x : movement.y
+            if candidate != dominant || distance * turn < 0 { turn = 0 }
+            candidate = dominant
+            turn += distance
+            if abs(turn) >= 12 {
+                axis = dominant
+                candidate = nil
                 turn = 0
+                // Never replay suppressed drift or fling on the old axis.
+                direction = .zero
+                remainder = .zero
             }
+        } else if turn != 0 {
+            let remaining = max(0, abs(turn) - max(dx, dy) * 2)
+            turn = turn < 0 ? -remaining : remaining
         }
         let delta = CGPoint(x: axis == .vertical ? 0 : movement.x, y: axis == .horizontal ? 0 : movement.y)
         if delta.x != 0 { direction.x = delta.x }
@@ -245,6 +279,9 @@ struct CanvasGestures: UIViewRepresentable {
     }
 
     var stopMomentum: () -> Bool
+    var touching: (Bool) -> Void
+    var target: (CGSize) -> CanvasTarget?
+    var earlyTouch: () -> Void
     var send: (Event) -> Void
 
     func makeUIView(context: Context) -> Surface { Surface(actions: self) }
@@ -286,7 +323,8 @@ struct CanvasGestures: UIViewRepresentable {
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
             let active = event?.touches(for: self) ?? touches
             if active.count == touches.count {
-                contact = CanvasContact(braking: actions.stopMomentum())
+                actions.touching(true)
+                contact = CanvasContact(braking: actions.stopMomentum(), target: currentTarget)
                 drag = .pending
                 previous = .zero
                 pair = nil
@@ -315,23 +353,49 @@ struct CanvasGestures: UIViewRepresentable {
         }
 
         override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+            if (event?.touches(for: self)?.count ?? 0) <= touches.count { actions.touching(false) }
             pair = nil
         }
 
         override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+            actions.touching(false)
             contact.cancel()
             pair = nil
             actions.send(.cancel)
         }
 
+        private var currentTarget: CanvasTarget? {
+            // Auto Layout can already describe the end of a keyboard or
+            // rotation animation while the pixels still move on screen.
+            guard let window, let shown = layer.presentation(),
+                  let screen = window.layer.presentation() else { return nil }
+            let final = layer.convert(bounds, to: window.layer)
+            let presented = shown.convert(shown.bounds, to: screen)
+            let epsilon = 1 / window.screen.scale
+            guard abs(final.minX - presented.minX) <= epsilon, abs(final.minY - presented.minY) <= epsilon,
+                  abs(final.width - presented.width) <= epsilon, abs(final.height - presented.height) <= epsilon
+            else { return nil }
+            return actions.target(bounds.size)
+        }
+
+        private func validateTarget() -> Bool {
+            let current = currentTarget
+            guard contact.validate(current) else {
+                actions.send(.cancel)
+                return false
+            }
+            return true
+        }
+
         @objc private func tapped(_ gr: UITapGestureRecognizer) {
             let right = gr.numberOfTouchesRequired == 2
             guard right ? contact.acceptsRightTap : contact.acceptsTap else { return }
+            guard validateTarget() else { actions.earlyTouch(); return }
             actions.send(.tap(gr.location(in: self), right: right))
         }
 
         @objc private func held(_ gr: UILongPressGestureRecognizer) {
-            guard contact.acceptsHold else { return }
+            guard contact.acceptsHold, validateTarget() else { return }
             switch gr.state {
             case .began, .changed, .ended:
                 let point = gr.location(in: self)
@@ -368,6 +432,7 @@ struct CanvasGestures: UIViewRepresentable {
                 let commit = released && drag.shouldNavigate(translation: translation, velocityX: gr.velocity(in: window).x)
                 actions.send(.back(released ? 0 : max(0, translation.x), commit: commit))
             case .scroll:
+                guard validateTarget() else { return }
                 let delta = CGPoint(x: translation.x - previous.x, y: translation.y - previous.y)
                 previous = translation
                 actions.send(.scroll(start, delta: delta, releaseSpeed: released ? gr.velocity(in: window) : nil))

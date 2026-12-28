@@ -126,25 +126,34 @@ public struct ConnectionSettingsSheet: View {
                     .accessibilityHint(L10n.t("查看性能诊断", "Show performance diagnostics"))
 
                     MoteSettingsGroup(title: L10n.t("远程控制", "Remote control"),
-                                      note: L10n.t("开启幕布后，Mac 屏幕变黑，手机仍可操作。",
-                                                   "The curtain darkens your Mac display while you control it from your phone.")) {
+                                      note: L10n.t("幕布遮住 Mac 屏幕，手机仍可操作。按 ⌃⌥⌘ Esc 可在 Mac 上解除。",
+                                                   "The curtain covers your Mac displays. Press ⌃⌥⌘ Esc on the Mac to release it.")) {
                         option(L10n.t("播放 Mac 声音", "Play Mac audio"), icon: "speaker.wave.2",
                                value: Binding(get: { session.audioEnabled }, set: { on in
                             if on != session.audioEnabled { session.toggleAudio() }
                         }))
                         divider
-                        option(L10n.privacyCurtain, icon: "eye.slash",
+                        option(session.curtainPending ? L10n.t("等待 Mac 确认幕布", "Confirming curtain…") : L10n.privacyCurtain, icon: "eye.slash",
                                value: Binding(get: { session.curtainEnabled }, set: { on in
                             if on != session.curtainEnabled { session.toggleCurtain() }
                         }))
+                        .disabled(session.curtainPending)
                     }
                     .disabled(!canControl)
 
-                    MoteSettingsGroup(title: L10n.t("剪贴板", "Clipboard")) {
+                    MoteSettingsGroup(title: L10n.t("剪贴板", "Clipboard"),
+                                      note: L10n.t("自动同步仅处理新复制的文字和图片。关闭后仍可手动粘贴。",
+                                                   "Only new text and images sync. Manual paste stays available.")) {
                         option(L10n.t("自动同步", "Auto-sync"), icon: "doc.on.doc",
-                               value: $session.autoSyncClipboardOnForeground)
-                            .accessibilityHint(L10n.t("返回 Mote 时将手机剪贴板同步到 Mac。",
-                                                      "Sync the phone clipboard to your Mac when returning to Mote."))
+                               value: $session.clipboard.enabled)
+                        if session.clipboard.enabled {
+                            divider
+                            option(L10n.t("返回 Mote 时发到 Mac", "Send to Mac on return"), icon: "arrow.up",
+                                   value: $session.clipboard.phoneToMac)
+                            divider
+                            option(L10n.t("使用 Mote 时从 Mac 接收", "Receive from Mac while active"), icon: "arrow.down",
+                                   value: $session.clipboard.macToPhone)
+                        }
                         divider
                         HStack {
                             Text(L10n.t("粘贴到 Mac", "Paste to Mac"))
