@@ -5,8 +5,9 @@
 <h1 align="center">Mote</h1>
 
 <p align="center">
-  <strong>Your Mac, one window at a time.</strong><br>
-  Open a Mac window on your phone. Tap a pane to bring it into focus.
+  <strong>Use your Mac the way you use your phone.</strong><br>
+  Tap, swipe, scroll, and type just like you would in a mobile app.<br>
+  Your Mac runs everything. Mote makes it feel natural on your phone.
 </p>
 
 <p align="center">
