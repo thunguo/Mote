@@ -1,0 +1,79 @@
+# Rust workspace. Keep Cargo.lock under version control.
+/target/
+**/*.rs.bk
+
+# Local builds, packaging and tool caches
+/dist/
+.DS_Store
+.build/
+.swiftpm/
+DerivedData/
+xcuserdata/
+*.xcarchive/
+*.xcresult/
+*.dSYM/
+*.ipa
+*.xcframework/
+*.xcuserstate
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# XcodeGen and UniFFI outputs. Keep project.yml and the source asset catalogs.
+/apps/ios/MoteIOS.xcodeproj/
+/apps/ios/Generated/
+/apps/mac-host/Sources/MoteFFIBindings/
+/apps/mac-host/Sources/CMoteFFI/libmote_ffi.a
+/apps/mac-host/Sources/CMoteFFI/mote_ffiFFI.h
+/apps/mac-host/Sources/CMoteFFI/module.modulemap
+/apps/android/generated-uniffi/
+
+# Android build products and machine-specific Gradle settings
+.gradle/
+local.properties
+/apps/android/**/build/
+/apps/android/**/.cxx/
+/apps/android/**/.externalNativeBuild/
+*.apk
+*.aab
+
+# Local signing, credentials, pairing state and relay configuration
+.env
+.env.*
+!.env.example
+*.mobileprovision
+*.provisionprofile
+*.p12
+*.p8
+*.pem
+*.key
+*.jks
+*.keystore
+*.local.xcconfig
+trusted_peers.json
+relay.toml
+
+# Local experiments and diagnostics
+/tools/layout-lab/.work/
+*.xcappdata/
+*.trace/
+*.log
+*.ips
+*.crash
+
+# Internal notes, research and private replay data. Only ship the README figures.
+/tools/layout-lab/
+/scripts/layout-replay/
+/scripts/**/README.md
+/design/**/README.md
+/docs/*
+!/docs/assets/
+/docs/assets/*
+!/docs/assets/mote.svg
+!/docs/assets/network.svg
+!/docs/assets/ios-apps.png
+!/docs/assets/ios-window.png
+!/docs/assets/mac-menu.png
+!/docs/assets/mac-settings.png
+!/docs/assets/android-terminal.png

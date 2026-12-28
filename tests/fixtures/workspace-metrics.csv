@@ -1,0 +1,5 @@
+version,task,path,mode,outcome,first_correct_ms,extra_actions,input_interruptions,input_errors,recovery_ms,mis_splits,corrections,minutes,comfort
+4.1,switch,lan,auto,ok,510,1,,,,0,0,,
+4.1,switch,lan,auto,interrupted,,,1,0,,,1,,
+4.1,reconnect,lan,auto,ok,6900,0,0,0,6500,,0,,
+4.1,session,lan,human,ok,,2,1,0,,0,1,30,4

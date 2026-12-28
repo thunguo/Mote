@@ -1,0 +1,162 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="996" viewBox="0 0 1160 996" role="img" aria-labelledby="title desc">
+  <title id="title">How Mote connects your phone to your Mac</title>
+  <desc id="desc">A one-time QR code pairs the devices. Mote looks for direct routes and can use public or self-hosted iroh relays according to policy. The dashed route is a planned Mote Home node on a Raspberry Pi, NAS or Mac mini. Input travels to the Mac and video and audio return to the phone over an end-to-end encrypted QUIC connection.</desc>
+  <style>
+    text { fill: #132443; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; text-anchor: middle }
+    .head { font-size: 26px; font-weight: 700; letter-spacing: -.4px }
+    .caption { font-size: 19px; fill: #48617c }
+    .label { font-size: 19px; font-weight: 600 }
+    .ink { fill: none; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round }
+    .flow { animation: flow 8s infinite; stroke-width: 6; stroke-dasharray: 3 110; stroke-linecap: round }
+    .relay { animation-delay: -4s }
+    .packet { animation: packet 3.6s linear infinite; stroke-width: 5; stroke-linecap: round; stroke-dasharray: 4 110 }
+    .return { animation-delay: -1.3s }
+    @keyframes packet { from { stroke-dashoffset: 4 } to { stroke-dashoffset: -110 } }
+    @keyframes flow {
+      0% { opacity: 0; stroke-dashoffset: 6 }
+      5% { opacity: 1 }
+      44% { opacity: 1 }
+      50%,100% { opacity: 0; stroke-dashoffset: -106 }
+    }
+    @media (prefers-reduced-motion: reduce) { .flow, .packet { animation: none; opacity: 0 } }
+  </style>
+  <defs>
+    <linearGradient id="paper" x2=".3" y2="1">
+      <stop stop-color="#ecf7fc"/><stop offset="1" stop-color="#eff0fc"/>
+    </linearGradient>
+    <linearGradient id="screen" x2=".63" y2="1">
+      <stop stop-color="#3454dc"/><stop offset=".5" stop-color="#142674"/><stop offset="1" stop-color="#06112d"/>
+    </linearGradient>
+    <linearGradient id="mint" x2=".5" y2="1">
+      <stop stop-color="#c3fff4"/><stop offset="1" stop-color="#20e5c1"/>
+    </linearGradient>
+    <linearGradient id="steel" x2=".3" y2="1">
+      <stop stop-color="#fff"/><stop offset=".6" stop-color="#d6deef"/><stop offset="1" stop-color="#b7c4dd"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="1158" height="994" rx="29" fill="url(#paper)" stroke="#c9d9ef" stroke-width="2"/>
+  <!-- Initial trust and address lookup are separate from the traffic path. -->
+  <rect x="28" y="26" width="1104" height="118" rx="22" fill="white" stroke="#d5e1f1" stroke-width="1.5"/>
+  <path d="M553 46V124" stroke="#d5e1f1" stroke-width="2"/>
+  <g transform="translate(58 60)" class="ink" stroke="#324e85">
+    <path d="M0 13V0H13M37 0H50V13M50 37V50H37M13 50H0V37"/>
+    <path d="M9 9H21V21H9ZM29 9H41V21H29ZM9 29H21V41H9ZM30 29H35V35H41M29 40H33M41 29V30" stroke-width="3.4"/>
+  </g>
+  <g transform="translate(613 85)" class="ink" stroke="#324e85">
+    <circle r="25"/><circle r="16"/><circle r="5" fill="#365fce"/>
+    <path d="M0 0L20 -20"/><circle cx="14" cy="-14" r="4" fill="#26ccaf" stroke="white"/>
+  </g>
+  <g style="text-anchor:start">
+    <text x="134" y="70" class="head" style="text-anchor:start">Pair once</text>
+    <text x="134" y="103" class="caption" style="text-anchor:start">Scan a QR code to trust the phone.</text>
+    <text x="664" y="70" class="head" style="text-anchor:start">Find a path</text>
+    <text x="664" y="103" class="caption" style="text-anchor:start">Local mDNS and internet discovery, if allowed.</text>
+  </g>
+  <g transform="translate(0 132)">
+  <!-- Solid routes are available today. The dots alternate to show two possible paths. -->
+  <g fill="none">
+    <path d="M136 164V142Q136 96 182 96H978Q1024 96 1024 142V164" stroke="#2bb599" stroke-width="3"/>
+    <path class="flow" d="M136 164V142Q136 96 182 96H978Q1024 96 1024 142V164" pathLength="100" stroke="#008361"/>
+    <path class="flow" d="M1024 164V142Q1024 96 978 96H182Q136 96 136 142V164" pathLength="100" stroke="#008361"/>
+    <path d="M176 237H945" stroke="#84a2ef" stroke-width="3"/>
+    <path class="flow relay" d="M176 237H945" pathLength="100" stroke="#2551d3"/>
+    <path class="flow relay" d="M945 237H176" pathLength="100" stroke="#2551d3"/>
+    <path d="M136 354V420Q136 465 181 465H979Q1024 465 1024 420V354" stroke="#9086ce" stroke-width="3.5" stroke-dasharray="8 9"/>
+  </g>
+  <text x="580" y="65" class="head" style="fill:#006950">Direct IP · preferred</text>
+  <text x="580" y="143" class="caption">Local network or internet · peer to peer</text>
+  <g transform="translate(580 96)">
+    <circle r="20" fill="#d9fcf1" stroke="#2bb599" stroke-width="2"/>
+    <g class="ink" stroke="#00765f"><rect x="-8" y="-2" width="16" height="13" rx="3"/><path d="M-5 -3V-6A5 5 0 0 1 5 -6V-3M0 3V6"/></g>
+  </g>
+  <!-- Endpoint devices. -->
+  <g transform="translate(136 223)">
+    <rect x="-38" y="-68" width="76" height="136" rx="18" fill="#132446"/>
+    <rect x="-33.5" y="-63.5" width="67" height="127" rx="14.5" fill="url(#screen)"/>
+    <rect x="-12" y="-59" width="24" height="6" rx="3" fill="#061325"/>
+    <path d="M-20 -13Q-20 -20 -13 -20H0V4H20V13Q20 20 13 20H-13Q-20 20 -20 13Z" fill="url(#steel)"/>
+    <rect x="5" y="-20" width="15" height="19" rx="4.5" fill="url(#mint)"/>
+    <rect x="-12" y="55" width="24" height="2.3" rx="1" fill="white"/>
+    <text y="106" class="head">Phone</text>
+  </g>
+  <g transform="translate(1024 223)">
+    <rect x="-82" y="-57" width="164" height="108" rx="10" fill="#132446"/>
+    <rect x="-77" y="-52" width="154" height="98" rx="6" fill="url(#screen)"/>
+    <rect x="-61" y="-39" width="122" height="73" rx="7" fill="#f7fbff"/>
+    <circle cx="-52" cy="-31" r="2.4" fill="#f47d73"/><circle cx="-44" cy="-31" r="2.4" fill="#ffbf36"/><circle cx="-36" cy="-31" r="2.4" fill="#27c288"/>
+    <rect x="-55" y="-22" width="31" height="49" rx="3" fill="#dce8fa"/>
+    <rect x="-18" y="-22" width="72" height="23" rx="3" fill="url(#mint)"/>
+    <path d="M-17 9H45M-17 17H23" stroke="#a5bbe1" stroke-width="3.8" stroke-linecap="round"/>
+    <path d="M-99 49H99V52Q98 61 84 61H-84Q-98 61 -99 52Z" fill="#96a7c9"/>
+    <path d="M-99 49H99V52H-99ZM-20 49H20L16 54H-16Z" fill="#657697"/>
+    <text y="106" class="head">Mac host</text>
+  </g>
+  <!-- Forwarding and endpoint discovery. -->
+  <g transform="translate(580 237)">
+    <rect x="-294" y="-65" width="588" height="138" rx="25" fill="white" stroke="#a6bbef" stroke-width="2"/>
+    <g transform="translate(-234 -15)" class="ink" stroke="#2b55bc">
+      <path fill="#dfebff" d="M-17 13A14 14 0 1 1 -14 -15A19 19 0 0 1 21 -10A12 12 0 0 1 21 13Z"/>
+      <path d="M-10 -4H9L4 -9M10 4H-9L-4 9"/>
+    </g>
+    <text x="0" y="-27" class="head" style="fill:#244eac">iroh relay</text>
+    <text x="0" y="3" class="caption">Forwards encrypted traffic when needed</text>
+    <rect x="-222" y="18" width="205" height="39" rx="13" fill="#e7efff"/>
+    <rect x="17" y="18" width="205" height="39" rx="13" fill="#e7efff"/>
+    <text x="-120" y="44" class="label" style="fill:#244eac">Public pool</text>
+    <text x="120" y="44" class="label" style="fill:#244eac">Self-hosted</text>
+  </g>
+  <!-- A planned route, deliberately separate from a standard relay. -->
+  <g transform="translate(580 0)">
+    <rect x="-366" y="346" width="732" height="246" rx="26" fill="#fcfbff" stroke="#978bda" stroke-width="2.4" stroke-dasharray="9 7"/>
+    <text x="-96" y="391" class="head" style="fill:#4c4290">Mote Home</text>
+    <rect x="-5" y="364" width="185" height="36" rx="18" fill="#ede7ff"/>
+    <text x="87" y="389" class="label" style="fill:#6044a2">In development</text>
+    <g transform="translate(-216 457)">
+      <rect x="-39" y="-27" width="78" height="54" rx="6" fill="#c2f3e6" stroke="#2d716d" stroke-width="2.5"/>
+      <rect x="-28" y="-23" width="44" height="5" rx="1" fill="#477e7b"/>
+      <rect x="-19" y="-9" width="22" height="22" rx="3" fill="#195968"/>
+      <path d="M-32 0H-22M-8 -14V-6M5 2H23M-8 10V21" stroke="#277e79" stroke-width="2.5"/>
+      <g fill="url(#steel)" stroke="#476a79" stroke-width="2">
+        <rect x="21" y="-21" width="22" height="18" rx="2"/><rect x="21" y="3" width="22" height="18" rx="2"/>
+        <rect x="-32" y="18" width="12" height="12" rx="1.5"/>
+      </g>
+      <circle cx="-31" cy="-10" r="3" fill="#eefef7"/>
+      <text y="65" class="label">Raspberry Pi</text>
+    </g>
+    <g transform="translate(0 457)">
+      <rect x="-34" y="-30" width="68" height="60" rx="7" fill="url(#steel)" stroke="#6c7e9b" stroke-width="2.5"/>
+      <rect x="-24" y="-22" width="16" height="44" fill="#344461" rx="3"/>
+      <rect x="-3" y="-22" width="16" height="44" fill="#344461" rx="3"/>
+      <path d="M-19 14H-13M2 14H8" stroke="#4ef5ce" stroke-width="3.5" stroke-linecap="round"/>
+      <circle cx="23" cy="-13" r="3" fill="#00a688"/>
+      <text y="65" class="label">NAS</text>
+    </g>
+    <g transform="translate(216 457)">
+      <rect x="-43" y="-22" width="86" height="47" rx="11" fill="url(#steel)" stroke="#6c7e9b" stroke-width="2.4"/>
+      <path d="M-42 -7Q-39 -2 -32 -2H32Q39 -2 42 -7" stroke="#94a3be" stroke-width="1.6" fill="none"/>
+      <path d="M-29 12H-21M-14 12H-6" stroke="#374962" stroke-width="4" stroke-linecap="round"/>
+      <circle cx="29" cy="12" r="2.5" fill="white"/>
+      <text y="65" class="label">Mac mini</text>
+    </g>
+    <text y="565" class="caption">Planned fallback after direct IP and before an allowed cloud relay</text>
+  </g>
+  </g>
+  <!-- The application streams share the selected encrypted connection. -->
+  <g transform="translate(28 755)">
+    <rect width="1104" height="213" rx="24" fill="#101f44"/>
+    <text x="552" y="43" class="head" style="fill:#fff">One end-to-end encrypted QUIC session</text>
+    <text x="91" y="138" class="label" style="fill:#fff">Phone</text>
+    <text x="1013" y="138" class="label" style="fill:#fff">Mac</text>
+    <g fill="none" class="ink">
+      <path d="M158 85H945M935 77L945 85L935 93" stroke="#4dcdb6"/>
+      <path d="M158 132H945M935 124L945 132L935 140M168 124L158 132L168 140" stroke="#b9bed8"/>
+      <path d="M945 179H158M168 171L158 179L168 187" stroke="#89baff"/>
+      <path class="packet" d="M158 85H945" pathLength="100" stroke="#bcfff0"/>
+      <path class="packet return" d="M945 179H158" pathLength="100" stroke="#def3ff"/>
+    </g>
+    <rect x="345" y="64" width="414" height="140" fill="#101f44"/>
+    <text x="552" y="92" class="label" style="fill:#87f7d9">Taps, scrolling and keyboard input</text>
+    <text x="552" y="139" class="label" style="fill:#e3eaff">Session control and window updates</text>
+    <text x="552" y="186" class="label" style="fill:#b7d7ff">HEVC or H.264 video · Opus audio</text>
+  </g>
+</svg>

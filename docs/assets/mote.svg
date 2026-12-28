@@ -1,0 +1,173 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1200" height="580" viewBox="0 0 1200 580" role="img" aria-labelledby="title desc">
+  <title id="title">One island itinerary, open on Mac and iPhone</title>
+  <desc id="desc">The phone focuses on the main pane of a wide Notes window. A tap checks off the camera on both screens.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; fill: #132342 }
+    .small { font-size: 14px; fill: #61718a }
+    .label { font-size: 16px; font-weight: 600 }
+    .line { fill: none; stroke: #53617a; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round }
+    .wake { animation: sail 10s ease-in-out infinite alternate }
+    .tap { opacity: 0; animation: tap 6s ease-out infinite }
+    .done { animation: check 6s ease-in-out infinite }
+    .signal { animation: signal 6s linear infinite }
+    .focus { animation: glow 6s ease-in-out infinite }
+    @keyframes sail { from { transform: translateX(-14px) } to { transform: translateX(18px) } }
+    @keyframes tap {
+      0%,24%,100% { transform: scale(.42); opacity: 0 }
+      28% { opacity: .95 }
+      44% { transform: scale(2.2); opacity: 0 }
+    }
+    @keyframes check { 0%,32%,92%,100% { opacity: 0 } 38%,86% { opacity: 1 } }
+    @keyframes signal {
+      0%,27%,100% { stroke-dashoffset: -100; opacity: 0 }
+      30% { opacity: 1 }
+      40% { stroke-dashoffset: 25; opacity: 0 }
+    }
+    @keyframes glow { 0%,28%,86%,100% { opacity: .38 } 41%,55% { opacity: 1 } }
+    @media (prefers-reduced-motion: reduce) {
+      .wake, .done, .tap, .signal, .focus { animation: none }
+    }
+  </style>
+  <defs>
+    <linearGradient id="night" x2="1" y2="1">
+      <stop stop-color="#0e1d5b"/><stop offset=".64" stop-color="#071336"/><stop offset="1" stop-color="#030925"/>
+    </linearGradient>
+    <radialGradient id="skyLight">
+      <stop stop-color="#315bef" stop-opacity=".9"/><stop offset="1" stop-color="#2244bb" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="tide">
+      <stop stop-color="#13ebcc" stop-opacity=".52"/><stop offset="1" stop-color="#09cdcf" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#7bc5ed"/><stop offset="1" stop-color="#ffe8c0"/>
+    </linearGradient>
+    <linearGradient id="sea" x2=".2" y2="1">
+      <stop stop-color="#5ed4cd"/><stop offset="1" stop-color="#067788"/>
+    </linearGradient>
+    <clipPath id="frame"><rect width="1200" height="580" rx="32"/></clipPath>
+    <clipPath id="coast"><rect width="304" height="124" rx="10"/></clipPath>
+    <clipPath id="mac"><rect width="714" height="430" rx="19"/></clipPath>
+    <filter id="shade" x="-.3" y="-.25" width="1.6" height="1.65" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="12" stdDeviation="14" flood-color="#02051f" flood-opacity=".42"/>
+    </filter>
+    <path id="wave" d="M-90 420 Q50 255 293 390 T811 340 T1310 134" fill="none"/>
+    <g id="island" clip-path="url(#coast)">
+      <rect width="304" height="124" fill="url(#sky)"/>
+      <path fill="#83a8c9" d="M0 61L46 48L67 53L107 38L138 52L169 56L202 48L216 52L266 37L304 43V80H0Z"/>
+      <circle cx="214" cy="36" r="18" fill="#fff8cd"/>
+      <path fill="#40678d" d="M201 68L247 52L261 50L280 42L304 36V77Z"/>
+      <path fill="url(#sea)" d="M0 66H304V124H0Z"/>
+      <path fill="#225777" d="M0 34L31 42L52 56L72 58L80 66L135 78H0Z"/>
+      <path fill="#dcf8eb" d="M0 78H102L44 84L0 89Z"/>
+      <path fill="none" stroke="#c5fff6" stroke-linecap="round" opacity=".67" d="M195 71H218M174 76H201M242 73H262M84 84H110M50 87H72M135 94H168M156 112H183M188 104H196M225 88H242"/>
+      <path fill="#239b8c" d="M0 88L35 97L80 101L113 116L195 117L239 98L266 92L304 74V124H0Z"/>
+      <path fill="#113b50" d="M0 98L46 106L66 104L128 124H0ZM181 124L240 102L255 100L304 80V124Z"/>
+      <g class="wake">
+        <path d="M185 98H223M189 101H214" stroke="#eafffe" stroke-linecap="round" opacity=".6"/>
+        <path d="M211 51V91" stroke="#2a4160" stroke-width="2"/>
+        <path d="M208 56L188 88H208Z" fill="#fffdf2"/>
+        <path d="M214 61L225 88H214Z" fill="#ff8950"/>
+        <path d="M186 90H227L219 96H193Z" fill="#102c50"/>
+      </g>
+    </g>
+    <g id="tick">
+      <circle r="10" fill="#ecaa17"/>
+      <path d="M-5 0L-1 4L6 -4" fill="none" stroke="white" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+    <g id="note">
+      <text y="28" font-size="31" font-weight="700" letter-spacing="-.8">Island trip</text>
+      <text y="52" class="small">Saturday, June 18  ·  Dongji Islands</text>
+      <use xlink:href="#island" y="70"/>
+      <text y="225" font-size="17">Follow the coast to the lighthouse.</text>
+      <text y="270" font-size="20" font-weight="650">Before we go</text>
+      <use xlink:href="#tick" x="11" y="298"/>
+      <text x="33" y="304" font-size="17" style="fill:#708096">Download ferry tickets</text>
+      <circle cx="11" cy="334" r="9" stroke="#abb5be" stroke-width="2" fill="none"/>
+      <use xlink:href="#tick" class="done" x="11" y="334"/>
+      <text x="33" y="340" font-size="17">Charge the camera</text>
+    </g>
+    <path id="folder" d="M0 2Q0 0 2 0H7L10 3H17Q19 3 19 5V13Q19 15 17 15H2Q0 15 0 13Z" stroke="#bd8b20" fill="none" stroke-width="1.6"/>
+    <g id="grid" class="line">
+      <rect width="7" height="7" rx="1.4"/><rect x="11" width="7" height="7" rx="1.4"/>
+      <rect y="11" width="7" height="7" rx="1.4"/><rect x="11" y="11" width="7" height="7" rx="1.4"/>
+    </g>
+    <g id="columns" class="line">
+      <rect width="22" height="17" rx="3"/><path d="M7 0V17M15 0V17"/>
+    </g>
+  </defs>
+  <g clip-path="url(#frame)">
+    <rect width="1200" height="580" fill="url(#night)"/>
+    <ellipse cx="206" cy="36" rx="660" ry="515" fill="url(#skyLight)"/>
+    <ellipse cx="963" cy="436" rx="433" ry="357" fill="url(#tide)"/>
+    <g stroke="#78d6ff" stroke-width="1.2" opacity=".14">
+      <use xlink:href="#wave" y="-70"/><use xlink:href="#wave" y="-39"/><use xlink:href="#wave"/>
+      <use xlink:href="#wave" y="47"/><use xlink:href="#wave" y="102"/><use xlink:href="#wave" y="165"/>
+    </g>
+    <!-- A wide Mac window with a highlighted content pane. -->
+    <g transform="translate(61 75)">
+      <rect width="714" height="430" rx="19" fill="white" filter="url(#shade)"/>
+      <g clip-path="url(#mac)">
+        <rect width="714" height="430" fill="white"/>
+        <rect width="148" height="430" fill="#edf1f8"/>
+        <rect x="148" width="205" height="430" fill="#f9fafc"/>
+        <path d="M148 0V430M353 0V430M353 50H714" fill="none" stroke="#dbe1ed"/>
+        <circle cx="23" cy="24" r="6.5" fill="#ff625b"/><circle cx="44" cy="24" r="6.5" fill="#ffbe31"/><circle cx="65" cy="24" r="6.5" fill="#28c841"/>
+        <g transform="translate(107 16)" class="line"><rect width="21" height="16" rx="3"/><path d="M7 0V16"/></g>
+        <text x="18" y="82" class="small" font-weight="600">iCloud</text>
+        <rect x="10" y="140" width="128" height="36" rx="9" fill="#dce4f0"/>
+        <g transform="translate(20 107)">
+          <use xlink:href="#folder"/><use xlink:href="#folder" y="43"/><use xlink:href="#folder" y="86"/>
+          <text x="30" y="13" font-size="16">Notes</text><text x="30" y="56" class="label">Travel</text><text x="30" y="99" font-size="16">Books</text>
+        </g>
+        <g transform="translate(168 0)">
+          <text y="37" font-size="22" font-weight="700">Travel</text>
+          <rect x="-9" y="58" width="183" height="62" rx="10" fill="#ffe5a2"/>
+          <text y="83" class="label">Island trip</text><text y="104" class="small">Walk the coast</text>
+          <text y="153" class="label">Packing list</text><text y="174" class="small">Coat, charger</text>
+          <text y="223" class="label">Seaside inn</text><text y="244" class="small">A mile from the pier</text>
+          <text y="293" class="label">Ferry terminal</text><text y="314" class="small">Check in early</text>
+          <text y="363" class="label">Bike ride</text><text y="384" class="small">What to bring</text>
+          <path d="M0 194H164M0 264H164M0 334H164M0 404H164" stroke="#dbe1ed"/>
+        </g>
+        <text x="379" y="31" font-size="19" font-weight="500">Aa</text>
+        <g class="line">
+          <circle cx="433" cy="25" r="9"/><path d="M429 25L432 28L437 22M462 17H481V33H462ZM462 23H481M468 17V33"/>
+          <path d="M640 22H635V35H653V22H648M644 27V13M639 18L644 13L649 18"/>
+          <circle cx="679" cy="23" r="7"/><path d="M684 28L690 34"/>
+        </g>
+        <use xlink:href="#note" x="381" y="64"/>
+      </g>
+      <rect class="focus" x="353" y="50" width="361" height="380" rx="17" stroke="#5ff1cf" stroke-width="4" fill="none"/>
+    </g>
+    <path d="M778 290H873" stroke="#72e8dc" stroke-width="2" stroke-dasharray="3 6"/>
+    <path class="signal" d="M778 290H873" stroke="#dcfffc" stroke-width="5" stroke-linecap="round" stroke-dasharray="20 200"/>
+    <circle cx="777" cy="290" r="5" fill="#7affde"/>
+    <!-- The same content, framed for touch on a phone. -->
+    <g transform="translate(866 25)">
+      <rect width="273" height="530" rx="44" fill="#03091e" stroke="#a7bad9" stroke-width="2.5" filter="url(#shade)"/>
+      <rect x="7" y="7" width="259" height="516" rx="38" fill="#fff"/>
+      <rect x="97" y="14" width="79" height="21" rx="11" fill="#050911"/>
+      <text x="35" y="30" font-size="13" font-weight="700">9:41</text>
+      <path d="M195 28V25M199 28V23M203 28V21M207 28V19" stroke="#11213b" stroke-width="2.6"/>
+      <rect x="214" y="19" width="19" height="10" rx="3" fill="#11213b"/><path d="M235 22V26" stroke="#11213b" stroke-width="1.8"/>
+      <path d="M32 52L23 61L32 70" stroke="#2450c9" stroke-linecap="round" stroke-width="2.5" fill="none"/>
+      <text x="47" y="66" font-size="15" font-weight="600">Island trip</text>
+      <path d="M124 59L128 63L132 59" class="line"/>
+      <use xlink:href="#columns" x="158" y="53"/>
+      <g class="line"><rect x="195" y="54" width="22" height="15" rx="3"/><path d="M199 58H213M199 61H213" stroke-dasharray="1 3.3"/><path d="M202 65H210"/></g>
+      <path d="M234 61H250" stroke="#193158" stroke-width="4" stroke-dasharray=".1 6.8" stroke-linecap="round"/>
+      <path d="M7 81H266M7 451H266" stroke="#dbe1ed"/>
+      <g transform="translate(22 130) scale(.75)">
+        <use xlink:href="#note"/>
+        <g transform="translate(11 334)"><circle class="tap" r="15" stroke="#287aff" stroke-width="2.8" fill="#59b9ff" fill-opacity=".3"/></g>
+      </g>
+      <g font-size="12" font-weight="600" text-anchor="middle">
+        <rect x="167" y="459" width="49" height="32" rx="12" fill="#e5efff"/>
+        <text x="44" y="480">Window</text><text x="102" y="480">Sidebar</text><text x="146" y="480">List</text>
+        <text x="191" y="480" style="fill:#2451c9">Main</text>
+      </g>
+      <use xlink:href="#grid" x="231" y="466"/>
+      <rect x="92" y="507" width="89" height="4" rx="2" fill="#15203a"/>
+    </g>
+  </g>
+</svg>

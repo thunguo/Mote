@@ -1,0 +1,562 @@
+syntax = "proto3";
+
+package mote.v1;
+
+// ============================================================================
+// Common Primitives
+// ============================================================================
+
+enum Platform {
+  PLATFORM_UNSPECIFIED = 0;
+  PLATFORM_MACOS = 1;
+  PLATFORM_IOS = 2;
+  PLATFORM_ANDROID = 3;
+}
+
+enum VideoCodec {
+  VIDEO_CODEC_HEVC = 0;
+  VIDEO_CODEC_H264 = 1;
+  VIDEO_CODEC_AV1 = 2;
+}
+
+enum LayoutMode {
+  LAYOUT_MODE_AUTO = 0;
+  LAYOUT_MODE_FIT = 1;           // Narrowable window reflowed to portrait HiDPI
+  LAYOUT_MODE_PANE = 2;          // Wide window kept readable with structural snap panes
+  LAYOUT_MODE_FULL_DESKTOP = 3;  // Fallback full desktop view
+}
+
+// Legacy names/numeric IDs are kept for compatibility. In current builds
+// 1 describes private/shared IP space and 2 other IP space. Neither identifies
+// the system interface, physical location or quality. 0 includes no selection.
+enum ConnectionPath {
+  CONNECTION_PATH_UNKNOWN = 0;
+  CONNECTION_PATH_LAN_DIRECT = 1;
+  CONNECTION_PATH_WAN_P2P = 2;
+  CONNECTION_PATH_RELAY = 3;
+}
+
+message RectF {
+  float x = 1;
+  float y = 2;
+  float width = 3;
+  float height = 4;
+}
+
+message SizeU32 {
+  uint32 width = 1;
+  uint32 height = 2;
+}
+
+// ============================================================================
+// Stream 0: Control & Session Management (Reliable Bi-di QUIC Stream)
+// ============================================================================
+
+message ControlMessage {
+  uint64 seq = 1;
+  oneof payload {
+    Hello hello = 2;
+    HelloAck hello_ack = 3;
+    PairRequest pair_request = 4;
+    PairResult pair_result = 5;
+    ViewportConfig viewport_config = 6;
+    SelectWindow select_window = 7;
+    LaunchApp launch_app = 8;
+    CloseWindow close_window = 9;
+    ToggleCurtain toggle_curtain = 10;
+    ToggleAudio toggle_audio = 11;
+    RequestUnlock request_unlock = 12;
+    ClipboardSync clipboard_sync = 13;
+    SessionStatus session_status = 14;
+    Ping ping = 15;
+    Pong pong = 16;
+  }
+}
+
+message Hello {
+  uint32 protocol_version = 1;
+  string device_name = 2;
+  Platform platform = 3;
+  repeated VideoCodec supported_codecs = 4;
+  uint32 max_width = 5;
+  uint32 max_height = 6;
+  uint32 max_fps = 7;
+}
+
+message HelloAck {
+  uint32 protocol_version = 1;
+  string host_name = 2;
+  bool accepted = 3;
+  string reject_reason = 4;
+  VideoCodec selected_codec = 5;
+  bool requires_pairing = 6;
+  bool screen_locked = 7;
+  bool virtual_display_available = 8;
+}
+
+message PairRequest {
+  string pairing_token = 1;
+  string device_name = 2;
+  Platform platform = 3;
+}
+
+message PairResult {
+  bool approved = 1;
+  string reason = 2;
+}
+
+message ViewportConfig {
+  uint32 logical_width = 1;
+  uint32 logical_height = 2;
+  float scale_factor = 3;
+  uint32 target_fps = 4;
+  LayoutMode preferred_mode = 5;
+}
+
+message SelectWindow {
+  uint32 window_id = 1;
+  LayoutMode requested_mode = 2;
+  uint64 request_id = 3;
+  bool supports_whole_window = 4; // This request can receive mode 249 and WindowGeometry.
+}
+
+message LaunchApp {
+  string bundle_id = 1;
+  uint64 request_id = 2; // Correlate success and refusal even before a window exists.
+  bool supports_whole_window = 3; // Same opt-in as SelectWindow, including cold launch.
+}
+
+message CloseWindow {
+  uint32 window_id = 1;
+}
+
+message ToggleCurtain {
+  bool enabled = 1;
+}
+
+message ToggleAudio {
+  bool enabled = 1;
+}
+
+message RequestUnlock {
+  string password = 1;
+}
+
+message ClipboardSync {
+  string mime_type = 1; // e.g. "text/plain", "image/png"
+  bytes data = 2;
+  uint64 content_hash = 3;
+}
+
+message SessionStatus {
+  ConnectionPath path = 1;
+  uint32 rtt_ms = 2;
+  bool screen_locked = 3;
+  bool curtain_enabled = 4;
+  bool audio_enabled = 5;
+  string warning = 6;
+  // Optional progress in the current authenticated session. Zero stream
+  // means no evidence. Capture timestamps are in the video header's clock.
+  uint64 video_stream_id = 7;
+  uint64 latest_capture_us = 8;
+  uint64 captured_frames = 9;
+  uint64 encoded_frames = 10;
+  uint64 written_frames = 11;
+  uint64 skipped_frames = 12;
+}
+
+message Ping {
+  uint64 sent_ts_us = 1;
+}
+
+message Pong {
+  uint64 sent_ts_us = 1;
+  uint64 recv_ts_us = 2;
+}
+
+// ============================================================================
+// Stream 1: High-Priority Semantic & Input Sync (Reliable Bi-di QUIC Stream)
+// ============================================================================
+
+message SemanticMessage {
+  uint64 seq = 1;
+  oneof payload {
+    StageSnapshot stage_snapshot = 2;
+    WindowLayoutMeta window_layout_meta = 3;
+    FocusInputState focus_input_state = 4;
+    MenuTreeResponse menu_tree_response = 5;
+    PointerInput pointer_input = 6;
+    ScrollInput scroll_input = 7;
+    TextCommit text_commit = 8;
+    KeyCombo key_combo = 9;
+    QueryMenu query_menu = 10;
+    InvokeMenuItem invoke_menu_item = 11;
+    SpotlightQuery spotlight_query = 12;
+    SpotlightResults spotlight_results = 13;
+    MediaStats media_stats = 14;
+    BitrateCommand bitrate_command = 15;
+    SelectPane select_pane = 16;
+    NativePopupEvent native_popup_event = 17;
+    TerminalCommand terminal_command = 18;
+    TerminalOutput terminal_output = 19;
+    FileListRequest file_list_request = 20;
+    FileListResponse file_list_response = 21;
+    FilePreviewRequest file_preview_request = 22;
+    FilePreviewResponse file_preview_response = 23;
+    PaneLayoutEdit pane_layout_edit = 24;
+    InputFrameMarker input_frame_marker = 25;
+    PlaybackState playback_state = 26;
+    ActionResult action_result = 27;
+  }
+}
+
+message WindowSummary {
+  uint32 window_id = 1;
+  int32 pid = 2;
+  string app_name = 3;
+  string bundle_id = 4;
+  string title = 5;
+  SizeU32 current_size = 6;
+  SizeU32 min_size = 7;
+  bool is_focused = 8;
+  bytes thumbnail_webp = 9;
+}
+
+message DockApp {
+  string app_name = 1;
+  string bundle_id = 2;
+  bool is_running = 3;
+  bytes icon_png = 4;
+}
+
+message StageSnapshot {
+  repeated WindowSummary windows = 1;
+  repeated DockApp dock_apps = 2;
+  uint32 active_window_id = 3;
+}
+
+message PaneRegion {
+  string label = 1;      // e.g. "Sidebar", "Main", "Right", "Editor", "Bottom"
+  RectF bounds_norm = 2; // Normalized 0..1 within window frame
+  bool is_primary = 3;
+  int32 parent_index = 4; // -1 = top-level column; >= 0 = nested 2D sub-pane inside panes[parent_index]
+  string role = 5;        // "sidebar", "main", "inspector", "sub_top", "sub_bottom", "rail_drawer"
+}
+
+message RailActionItem {
+  uint64 action_id = 1;  // ID dispatched back via InvokeMenuItem
+  string title = 2;      // Human-readable title (e.g. "Explorer", "Search", or Tab title)
+  string icon_hint = 3;  // SF Symbol suggestion (e.g. "folder", "magnifyingglass", "globe")
+  bool is_selected = 4;
+  string group = 5;      // "rail" (narrow icon rail) or "tab" (top tab bar)
+}
+
+// All dimensions are Mac points. Rectangles use the complete window's
+// top-left as origin (positive y downward), never global display coordinates.
+message WindowGeometry {
+  // In this version a change of geometry requires a new stream. Its nonzero
+  // stream_id is also the geometry revision echoed by existing input messages.
+  uint64 revision = 1;
+  float window_width = 2;
+  float window_height = 3;
+  RectF content = 4;  // Editable area used to normalize PaneLayoutEdit.
+  RectF coverage = 5; // Actual transmitted area used to normalize pointer and scroll.
+}
+
+message WindowLayoutMeta {
+  uint32 window_id = 1;
+  // Pane index, 249 for negotiated whole window including toolbar,
+  // 255 for content excluding the top, 254 for closed/unavailable.
+  // During popup_view this identifies the underlying view, not the popup crop.
+  LayoutMode active_mode = 2;
+  uint32 frame_width = 3;
+  uint32 frame_height = 4;
+  float scale_factor = 5;
+  repeated PaneRegion panes = 6;
+  repeated RailActionItem rail_actions = 7;
+  uint64 layout_id = 8; // Nonzero for editable content, replaced on window activation or layout edit.
+  float content_top = 9; // Fraction of the full window excluded from the 255 content view.
+  bool has_custom_layout = 10;
+  uint32 preferred_column = 11;
+  uint64 stream_id = 12; // Earliest Mac capture timestamp (us) for this crop. Zero for legacy peers.
+  uint64 request_id = 13; // SelectWindow correlation, including A -> B -> A.
+  bool popup_view = 14; // A temporary crop for complex dialogs. Don't remember it.
+  bool supports_action_results = 15;
+  // 1 closed, 2 capture failure, 3 unresolved focus, 4/5 client timeouts,
+  // 6 capture lost, 7 moved or not visible, 8 unshared, 9 no window,
+  // 10 launch failed, 11 absent from shareable content, 12 no first frame.
+  // Zero is unspecified.
+  uint32 unavailable_reason = 16;
+  WindowGeometry geometry = 17; // Absent for legacy peers, popup crops and refusals.
+}
+
+// Coordinates relative to full content, excluding the title bar. Only the Mac persists edits.
+message PaneLayoutEdit {
+  uint32 window_id = 1;
+  uint64 layout_id = 2;
+  repeated float right_edges = 3; // 1..6 increasing x positions, ending at 1.
+  repeated float horizontal_splits = 4; // One y per column, 0 means unsplit.
+  uint32 preferred_column = 5;
+  bool reset = 6;
+}
+
+message FocusInputState {
+  bool is_editable = 1;
+  RectF input_rect_norm = 2; // Normalized 0..1 inside active window
+  string role = 3;           // e.g. "AXTextField", "AXTextArea", "AXSearchField"
+  bool has_selection = 4;
+  bool is_secure = 5;        // Password field -> hide preview on mobile
+  uint32 window_id = 6;
+  uint64 tap_id = 7;
+  bool navigation_hit = 8; // AX row, list item or link at the tap, never inferred from an app name.
+  uint64 stream_id = 9;
+  RectF caret_rect_norm = 10;
+  bool refresh = 11; // Geometry or focus loss only. Never opens the keyboard.
+}
+
+enum PointerPhase {
+  POINTER_PHASE_TAP = 0;
+  POINTER_PHASE_DOUBLE_TAP = 1;
+  POINTER_PHASE_HOVER = 2;
+  POINTER_PHASE_DOWN = 3;
+  POINTER_PHASE_MOVE = 4;
+  POINTER_PHASE_UP = 5;
+  POINTER_PHASE_RIGHT_CLICK = 6;
+}
+
+message PointerInput {
+  uint32 window_id = 1;
+  PointerPhase phase = 2;
+  float x_norm = 3;          // Normalized 0..1 within active stream frame
+  float y_norm = 4;
+  bool magnetic_assist = 5;  // Allow AX magnetic hit-test snapping
+  uint64 tap_id = 6; // Echoed on FocusInputState, zero for legacy peers.
+  uint64 stream_id = 7;
+}
+
+enum ScrollPhase {
+  SCROLL_PHASE_BEGIN = 0;
+  SCROLL_PHASE_UPDATE = 1;
+  SCROLL_PHASE_MOMENTUM = 2;
+  SCROLL_PHASE_END = 3;
+}
+
+message ScrollInput {
+  uint32 window_id = 1;
+  ScrollPhase phase = 2;
+  float x_norm = 3;
+  float y_norm = 4;
+  float delta_x = 5;
+  float delta_y = 6;
+  uint64 stream_id = 7;
+}
+
+// Optional, capability negotiated. No user content. Zero action_id means legacy.
+// Dispatched = submitted to macOS, never confirmation of a business outcome.
+message ActionResult {
+  uint32 window_id = 1;
+  uint64 stream_id = 2;
+  uint64 action_id = 3;
+  // 1 dispatched, 2 target lost, 3 dispatch failed, 4 stale command, 5 uncertain.
+  uint32 status = 4;
+}
+
+message TextCommit {
+  string text = 1;
+  uint32 window_id = 2;
+  uint64 stream_id = 3;
+  uint64 tap_id = 4;
+  uint64 action_id = 5;
+}
+
+// Modifier bitmask: 1=Cmd, 2=Shift, 4=Opt/Alt, 8=Ctrl, 16=Fn
+message KeyCombo {
+  uint32 key_code = 1;       // macOS CGKeyCode
+  uint32 modifiers = 2;
+  bool is_down = 3;
+  bool is_tap = 4;           // Convenience: press + release atomically
+  uint32 window_id = 5;
+  uint64 stream_id = 6;
+  uint64 tap_id = 7;
+  uint64 action_id = 8;
+}
+
+enum MenuSource {
+  MENU_SOURCE_MENU_BAR = 0;
+  MENU_SOURCE_CONTEXT = 1;
+}
+
+message QueryMenu {
+  uint32 window_id = 1;
+  MenuSource source = 2;
+  float x_norm = 3;          // Only used for CONTEXT
+  float y_norm = 4;
+  uint64 stream_id = 5;
+  uint64 request_id = 6;
+}
+
+message MenuItemNode {
+  uint64 node_id = 1;
+  string title = 2;
+  string shortcut = 3;
+  bool enabled = 4;
+  bool is_separator = 5;
+  repeated MenuItemNode children = 6;
+  bool checked = 7;
+}
+
+message MenuTreeResponse {
+  uint32 window_id = 1;
+  MenuSource source = 2;
+  repeated MenuItemNode items = 3;
+  uint64 stream_id = 4;
+  uint64 request_id = 5;
+}
+
+message InvokeMenuItem {
+  uint32 window_id = 1;
+  uint64 node_id = 2;
+  uint64 stream_id = 3;
+  uint64 menu_id = 4; // Menu request or popup ID. Node 0 dismisses a matching popup.
+  uint64 action_id = 5;
+}
+
+message SpotlightQuery {
+  string query = 1;
+  uint32 max_results = 2;
+}
+
+message SpotlightEntry {
+  string id = 1;
+  string title = 2;
+  string subtitle = 3;
+  string bundle_id = 4;
+  string kind = 5; // "app", "window", "file"
+}
+
+message SpotlightResults {
+  string query = 1;
+  repeated SpotlightEntry entries = 2;
+}
+
+// Host clock after injecting a tap. Correlates with capture_ts_us, not proof of a UI change.
+message InputFrameMarker {
+  uint32 window_id = 1;
+  uint64 tap_id = 2;
+  uint64 injected_ts_us = 3;
+  uint64 stream_id = 4;
+}
+
+// Client video preferences. Does not close a window or interrupt audio.
+message PlaybackState {
+  bool video_paused = 1;
+  uint32 fps_limit = 2; // zero = normal host policy
+}
+
+message MediaStats {
+  float decoded_fps = 1;
+  uint32 render_delay_ms = 2;
+  uint32 dropped_frames = 3;
+  bool request_idr = 4;
+  uint32 estimated_rtt_ms = 5; // measured control RTT, zero if unknown
+  // Optional hints. A zero activity selects the legacy controller.
+  uint32 activity = 6; // 1 reading, 2 scrolling, 3 settled, 4 input, 5 other motion
+  uint32 bottleneck = 7; // 1 transport, 2 decode/display, 3 source, 0 no evidence
+  uint32 network_cost = 8; // 1 expensive, 2 constrained, 0 unknown or normal
+  uint32 video_lag_ms = 9; // capture timestamp gap, not a glass-to-glass latency
+  uint64 stream_id = 10;
+  uint64 route_revision = 11; // local to this authenticated client connection
+}
+
+message BitrateCommand {
+  uint32 target_bitrate_kbps = 1;
+  uint32 max_bitrate_kbps = 2;
+  bool force_idr = 3;
+}
+
+// ============================================================================
+// v1.0 Extensions: Live Column Carving, Option-A Popups, Native PTY & Files
+// ============================================================================
+
+message SelectPane {
+  uint32 window_id = 1;
+  uint32 pane_index = 2; // Pane index, 249 = negotiated whole window, 255 = content only.
+  uint64 stream_id = 3;
+}
+
+message PopupActionItem {
+  uint64 node_id = 1;
+  string title = 2;
+  string shortcut = 3;
+  bool enabled = 4;
+  bool is_default = 5;
+  bool is_destructive = 6;
+  bool checked = 7;
+  repeated MenuItemNode children = 8;
+}
+
+// Option-A real-time feedback: when a Mac menu/sheet/dialog pops up,
+// send structured native items if readable, or trigger dismissal when closed.
+message NativePopupEvent {
+  bool is_open = 1;
+  string kind = 2;  // "menu", "dialog", "sheet"
+  string title = 3;
+  string message = 4;
+  repeated PopupActionItem actions = 5;
+  uint32 window_id = 6;
+  uint64 stream_id = 7;
+  uint64 popup_id = 8;
+}
+
+enum TerminalCmdKind {
+  TERMINAL_CMD_START = 0;
+  TERMINAL_CMD_INPUT = 1;
+  TERMINAL_CMD_RESIZE = 2;
+  TERMINAL_CMD_STOP = 3;
+}
+
+message TerminalCommand {
+  TerminalCmdKind kind = 1;
+  bytes data = 2;
+  uint32 cols = 3;
+  uint32 rows = 4;
+  string cwd = 5;
+}
+
+message TerminalOutput {
+  bytes data = 1;
+  bool exited = 2;
+  int32 exit_code = 3;
+}
+
+message FileEntry {
+  string name = 1;
+  string path = 2;
+  bool is_dir = 3;
+  uint64 size_bytes = 4;
+  uint64 modified_unix = 5;
+}
+
+message FileListRequest {
+  string path = 1; // empty = user home directory
+}
+
+message FileListResponse {
+  string path = 1;
+  string parent_path = 2;
+  repeated FileEntry entries = 3;
+  string error = 4;
+}
+
+message FilePreviewRequest {
+  string path = 1;
+  uint32 max_bytes = 2;
+}
+
+message FilePreviewResponse {
+  string path = 1;
+  string mime_type = 2;
+  bytes content = 3;
+  bool truncated = 4;
+  string error = 5;
+}

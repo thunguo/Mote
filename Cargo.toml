@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mote-proto",
+    "crates/mote-core",
+    "crates/mote-ffi",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+bytes = "1.10"
+iroh = "1.7.0"
+iroh-mdns-address-lookup = "0.6.1"
+prost = "0.14.6"
+prost-build = "0.14.6"
+protox = "0.10.0"
+rand = "0.9"
+rusty-opus = "1.2.3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "sync", "time", "io-util"] }
+tracing = "0.1"
+uniffi = { version = "0.33.0", features = ["tokio"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
