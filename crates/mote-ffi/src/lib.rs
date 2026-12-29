@@ -15,7 +15,7 @@ use mote_proto::{
     VideoFramePacket, VideoStreamKind,
 };
 use tokio::runtime::Runtime;
-use tokio::sync::{Mutex, RwLock, RwLockReadGuard};
+use tokio::sync::{RwLock, RwLockReadGuard};
 
 pub use types::{
     FfiControlEvent, FfiDockApp, FfiFileEntry, FfiMenuItemNode, FfiPaneRegion, FfiPopupActionItem,
@@ -483,7 +483,9 @@ impl FfiMoteHost {
 pub struct FfiMoteClient {
     network_signal: Arc<tokio::sync::Notify>,
     rt: Arc<Runtime>,
-    client: Mutex<Option<MoteClient>>,
+    // Sends and path snapshots share the current client. Dial and shutdown
+    // stay exclusive so queued events cannot cross a session replacement.
+    client: RwLock<Option<MoteClient>>,
     endpoint_id_str: String,
 }
 
@@ -528,7 +530,7 @@ impl FfiMoteClient {
         Ok(Arc::new(Self {
             rt,
             network_signal: client.network_signal(),
-            client: Mutex::new(Some(client)),
+            client: RwLock::new(Some(client)),
             endpoint_id_str,
         }))
     }
@@ -542,7 +544,7 @@ impl FfiMoteClient {
     }
 
     pub fn connection_path_info(&self) -> FfiConnectionPathInfo {
-        self.client.try_lock().ok()
+        self.client.try_read().ok()
             .and_then(|guard| guard.as_ref().map(|peer| peer.active_connection_path_sync()))
             .unwrap_or_else(|| mote_core::ConnectionPathInfo {
                 detail: "Offline".into(), ..Default::default()
@@ -587,7 +589,7 @@ impl FfiMoteClient {
     pub fn send_control_event(&self, event: FfiControlEvent) -> Result<(), FfiError> {
         let msg = event.into_proto();
         self.rt.block_on(async {
-            let guard = self.client.lock().await;
+            let guard = self.client.read().await;
             let client = guard.as_ref().ok_or_else(|| FfiError::Core {
                 msg: "client already shut down".into(),
             })?;
@@ -598,7 +600,7 @@ impl FfiMoteClient {
     pub fn send_semantic_event(&self, event: FfiSemanticEvent) -> Result<(), FfiError> {
         let msg = event.into_proto();
         self.rt.block_on(async {
-            let guard = self.client.lock().await;
+            let guard = self.client.read().await;
             let client = guard.as_ref().ok_or_else(|| FfiError::Core {
                 msg: "client already shut down".into(),
             })?;
@@ -608,7 +610,7 @@ impl FfiMoteClient {
 
     pub fn shutdown(&self) {
         self.rt.block_on(async {
-            if let Some(client) = self.client.lock().await.take() {
+            if let Some(client) = self.client.write().await.take() {
                 client.shutdown().await;
             }
         });
@@ -623,7 +625,7 @@ impl FfiMoteClient {
         callback: Box<dyn ClientEventCallback>,
     ) -> Result<(), FfiError> {
         let mut rx = self.rt.block_on(async {
-            let guard = self.client.lock().await;
+            let guard = self.client.write().await;
             let client = guard.as_ref().ok_or_else(|| FfiError::Core {
                 msg: "client already shut down".into(),
             })?;
@@ -694,5 +696,48 @@ impl FfiOpusDecoder {
             msg: "opus decoder lock poisoned".into(),
         })?;
         Ok(dec.decode_to_pcm_f32_le(&opus_packet)?)
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn sending_feedback_does_not_hide_a_live_path() {
+        let phone = FfiMoteClient::start(FfiClientConfig {
+            device_name: "local".into(),
+            platform: Platform::Ios as u8,
+            storage_dir: None,
+            enable_mdns: false,
+            enable_relay: false,
+            custom_relay_url: None,
+            max_width: 800,
+            max_height: 600,
+            max_fps: 30,
+        }).unwrap();
+        phone.rt.block_on(async {
+            let (host, _events) = MoteHost::bind(
+                HostConfig { enable_relay: false, enable_mdns: false, ..HostConfig::default() },
+                TrustedPeerStore::in_memory(),
+            ).await.unwrap();
+            let ticket = host.create_pairing_ticket(60).await;
+            let (_, _session) = phone.client.write().await.as_ref().unwrap()
+                .connect(ticket.endpoint_addr, Some(ticket.pairing_token)).await.unwrap();
+            let before = phone.connection_path_info();
+            assert!(matches!(before.path_kind, 1 | 2));
+            {
+                // Hold the same guard as send_semantic_event across the poll.
+                let sending = phone.client.read().await;
+                sending.as_ref().unwrap().send_semantic(Default::default()).await.unwrap();
+                let during = phone.connection_path_info();
+                assert_eq!(during.path_kind, before.path_kind);
+                assert!(during.route_revision > 0);
+                assert!(phone.client.try_write().is_err());
+            }
+            host.shutdown().await;
+        });
+        phone.shutdown();
+        assert_eq!(phone.connection_path_info().path_kind, 0);
     }
 }

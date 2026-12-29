@@ -25,12 +25,15 @@ struct MoteRouteLabel: View {
 
     private var ready: Bool {
         guard case .connected = session.connectionState else { return false }
-        return !session.verifyingRoute && session.connectionPathKind != 0
+        return !session.verifyingRoute
     }
 
-    private var label: String {
+    var label: String {
         if case .reconnecting = session.connectionState { return L10n.reconnecting }
-        return ready ? session.shortPathLabel : L10n.quicConnecting
+        if session.verifyingRoute { return L10n.t("正在确认连接", "Checking connection") }
+        guard ready else { return L10n.quicConnecting }
+        // Authenticated sessions can precede the first transport sample.
+        return session.connectionPathKind == 0 ? L10n.t("已连接", "Connected") : session.shortPathLabel
     }
 
     var body: some View {
@@ -131,7 +134,7 @@ public struct StageView: View {
                         .layoutPriority(1)
                         .buttonStyle(MoteTactileButtonStyle())
                         .accessibilityLabel(L10n.t("连接设置", "Connection settings"))
-                        .accessibilityValue(session.shortPathLabel)
+                        .accessibilityValue(MoteRouteLabel(session: session).label)
                     }
                     Button {
                         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {

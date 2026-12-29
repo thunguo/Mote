@@ -16,6 +16,47 @@ enum InteractionTimingsTests {
         precondition(RouteRecovery.changed(old: 1, new: 1, previous: 2, revision: 4))
         precondition(RouteRecovery.changed(old: 1, new: 3, previous: 0, revision: 0))
         precondition(RouteRecovery.changed(old: 3, new: 0, previous: 4, revision: 0))
+        precondition(!RouteContinuity.needsMigration(from: nil, to: .cellular))
+        precondition(!RouteContinuity.needsMigration(from: .cellular, to: .cellular))
+        precondition(!RouteContinuity.needsMigration(from: .wifi, to: .wifi))
+        precondition(RouteContinuity.needsMigration(from: .cellular, to: .wifi))
+        precondition(RouteContinuity.needsMigration(from: .wifi, to: .cellular))
+        precondition(RouteContinuity.needsMigration(from: .cellular, to: .unavailable))
+        precondition(RouteContinuity.needsMigration(from: .unavailable, to: .cellular))
+
+        // Same-session relay reselections during a cellular gesture and a
+        // relay-to-IP upgrade must not enter the input suspension path.
+        var continuity = RouteContinuity()
+        for i in UInt64(1)...100 {
+            let now = i * 1_500_000
+            let newKind: UInt8 = i == 100 ? 2 : 3
+            precondition(continuity.observe(old: 3, new: newKind, previous: i, revision: i + 1,
+                                           controlMS: 48, recovering: false, at: now) == .probe)
+            continuity.sent(i)
+            continuity.acknowledged(i)
+            precondition(!continuity.timedOut(at: now + 1_100_000))
+        }
+        precondition(continuity.observe(old: 2, new: 2, previous: 1, revision: 1,
+                                       controlMS: 20, recovering: false, at: 0) == .keep)
+        // The reply to a ping from before the change cannot mask a failure.
+        continuity.sent(200)
+        precondition(continuity.observe(old: 2, new: 3, previous: 1, revision: 2,
+                                       controlMS: 20, recovering: false, at: 0) == .probe)
+        continuity.sent(201)
+        continuity.acknowledged(200)
+        precondition(continuity.observe(old: 3, new: 3, previous: 2, revision: 3,
+                                       controlMS: 20, recovering: false, at: 900_000) == .keep)
+        precondition(!continuity.timedOut(at: 999_999) && continuity.timedOut(at: 1_000_000))
+        continuity = RouteContinuity()
+        precondition(continuity.observe(old: 3, new: 0, previous: 1, revision: 1,
+                                       controlMS: 32, recovering: false, at: 0) == .suspend)
+        precondition(continuity.observe(old: 3, new: 2, previous: 1, revision: 2,
+                                       controlMS: nil, recovering: false, at: 0) == .suspend)
+        precondition(continuity.observe(old: 3, new: 2, previous: 1, revision: 2,
+                                       controlMS: 20, recovering: true, at: 0) == .suspend)
+        precondition(continuity.observe(old: 3, new: 2, previous: 1, revision: 2,
+                                       controlMS: 800, recovering: false, at: 0) == .probe)
+        precondition(!continuity.timedOut(at: 1_999_999) && continuity.timedOut(at: 2_000_000))
         var migration = RouteRecovery()
         migration.begin(at: 0)
         migration.confirm(hostTime: 99, selected: false)

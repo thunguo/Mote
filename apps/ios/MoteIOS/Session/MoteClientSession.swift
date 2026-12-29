@@ -233,6 +233,7 @@ public final class MoteClientSession: ObservableObject {
     public var rttMs: UInt32 { readings.control ?? 0 }
     private var pathGeneration: UInt64 = 0
     private var routeRevision: UInt64 = 0
+    private var routeContinuity = RouteContinuity()
     struct TransportSnapshot {
         let relayOnline: Bool
         let sent, received: UInt64
@@ -268,6 +269,14 @@ public final class MoteClientSession: ObservableObject {
     struct SystemNetwork: Equatable {
         let status: NWPath.Status
         let wifi, cellular, wired, other, expensive, constrained: Bool
+        var link: RouteContinuity.Link {
+            guard status == .satisfied else { return .unavailable }
+            if wired { return .wired }
+            if wifi { return .wifi }
+            if cellular { return .cellular }
+            return .other
+        }
+
         init(_ path: NWPath) {
             status = path.status
             wifi = path.usesInterfaceType(.wifi)
@@ -380,12 +389,18 @@ public final class MoteClientSession: ObservableObject {
         pathMonitor.pathUpdateHandler = { [weak self] path in
             Task { @MainActor [weak self] in
                 guard let self, self.lastPath != path else { return }
-                let initial = self.lastPath == nil
+                let previous = self.systemNetwork?.link
+                let network = SystemNetwork(path)
                 self.lastPath = path
-                self.systemNetwork = SystemNetwork(path)
-                guard !initial, !self.userRequestedDisconnect, let client = self.ffiClient else { return }
-                // Close input immediately. Coalesce Wi-Fi/route updates before asking
-                // the endpoint to rebind. Never launch a parallel control connection.
+                if self.systemNetwork != network { self.systemNetwork = network }
+                guard let previous, !self.userRequestedDisconnect, let client = self.ffiClient else { return }
+                // Cellular metadata, cost flags and same-interface updates can
+                // change while traffic is healthy. Still notify the endpoint
+                // (including Wi-Fi to Wi-Fi) without restarting the input gate.
+                guard RouteContinuity.needsMigration(from: previous, to: network.link) else {
+                    if self.pathChangeTask == nil { client.networkChanged() }
+                    return
+                }
                 self.pathChangeTask?.cancel()
                 if case .connected = self.connectionState, !self.backgrounded {
                     self.suspendForMigration()
@@ -409,6 +424,7 @@ public final class MoteClientSession: ObservableObject {
 
     public func handleSceneBecameActive() {
         endBackgroundKeepaliveTask()
+        let returningFromBackground = backgrounded
         if backgrounded, activeCarvedWindowID != nil {
             performance.start(.foreground, at: MediaTelemetry.now())
             canvas.awaitFreshFrame()
@@ -423,7 +439,9 @@ public final class MoteClientSession: ObservableObject {
         } else if case .disconnected = connectionState {
             autoConnectIfPaired()
         } else if case .connected = connectionState {
-            resumeFeedback()
+            // An interruption such as dismissing Control Center can leave
+            // the scene inactive without ever pausing the media session.
+            if returningFromBackground { resumeFeedback() }
             refreshStageSnapshot()
             if clipboard.uploads {
                 syncPhoneClipboardIfChanged()
@@ -1686,6 +1704,7 @@ public final class MoteClientSession: ObservableObject {
             let now = MediaTelemetry.now()
             if !backgrounded, let rtt = media.pong(sentTsUs, host: hostUs, at: now) {
                 connectionWatch.acknowledged(at: now)
+                routeContinuity.acknowledged(sentTsUs)
                 readings.acknowledged(rtt, at: now)
                 routeRecovery.confirm(hostTime: hostUs, selected: connectionPathKind != 0)
                 checkRouteRecovery(at: now)
@@ -2007,6 +2026,7 @@ public final class MoteClientSession: ObservableObject {
 
     private func ping() {
         let token = UInt64(Date().timeIntervalSince1970 * 1_000_000)
+        routeContinuity.sent(token)
         media.probe(token)
         sendControl(.ping(sentTsUs: token))
     }
@@ -2014,6 +2034,7 @@ public final class MoteClientSession: ObservableObject {
     private func clearNetworkReadings() {
         pathGeneration &+= 1
         routeRevision = 0
+        routeContinuity = .init()
         transport = nil
         readings = NetworkReadings()
         connectionPathDetail = ""
@@ -2188,8 +2209,14 @@ public final class MoteClientSession: ObservableObject {
                     if self.pathChangeTask == nil {
                         let path = NetworkReadings.Path(info.pathKind, info.rttMs)
                         let wasUnknown = self.connectionPathKind == 0
-                        if RouteRecovery.changed(old: self.connectionPathKind, new: path.kind,
-                                                 previous: self.routeRevision, revision: info.routeRevision) {
+                        switch self.routeContinuity.observe(
+                            old: self.connectionPathKind, new: path.kind, previous: self.routeRevision,
+                            revision: info.routeRevision, controlMS: self.readings.control,
+                            recovering: self.verifyingRoute, at: MediaTelemetry.now()
+                        ) {
+                        case .keep: break
+                        case .probe: self.ping()
+                        case .suspend:
                             self.suspendForMigration()
                             self.resumeFeedback(migrating: true)
                         }
@@ -2201,6 +2228,10 @@ public final class MoteClientSession: ObservableObject {
                                                            quality: path.kind == 0 ? nil : info.quality)
                         if wasUnknown, path.kind != 0, self.verifyingRoute { self.ping() }
                     }
+                }
+                if self.routeContinuity.timedOut(at: MediaTelemetry.now()) {
+                    self.suspendForMigration()
+                    self.resumeFeedback(migrating: true)
                 }
                 self.checkRouteRecovery(at: MediaTelemetry.now())
                 guard case .connected = self.connectionState, !self.backgrounded else { continue }

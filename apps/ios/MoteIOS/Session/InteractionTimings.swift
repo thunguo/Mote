@@ -42,6 +42,47 @@ func pendingClientWrites(control: DispatchQueue, semantic: DispatchQueue) -> Dis
     return writes
 }
 
+/// A path revision belongs to the existing authenticated QUIC session.
+/// Verify a live reselection without discarding the user's gesture or draft.
+struct RouteContinuity {
+    enum Link { case unavailable, cellular, wifi, wired, other }
+    enum Action { case keep, probe, suspend }
+    private var deadline: UInt64?
+    private var probes = Set<UInt64>()
+
+    static func needsMigration(from old: Link?, to new: Link) -> Bool {
+        guard let old else { return false }
+        return old != new
+    }
+
+    mutating func observe(old: UInt8, new: UInt8, previous: UInt64, revision: UInt64,
+                          controlMS: UInt32?, recovering: Bool, at now: UInt64) -> Action {
+        guard RouteRecovery.changed(old: old, new: new, previous: previous, revision: revision)
+        else { return .keep }
+        // Missing selection, an existing outage, or no recent control reply
+        // needs the full selected path + pong + fresh presentation gate.
+        guard old != 0, new != 0, !recovering, let controlMS else { return .suspend }
+        guard deadline == nil else { return .keep }
+        deadline = now + min(2_000_000, max(1_000_000, UInt64(controlMS) * 4_000))
+        return .probe
+    }
+
+    mutating func sent(_ token: UInt64) {
+        if deadline != nil { probes.insert(token) }
+    }
+
+    // Only called for a current, validated control reply. A pre-change ping
+    // cannot clear the deadline, and repeated revisions cannot extend it.
+    mutating func acknowledged(_ token: UInt64) {
+        if probes.contains(token) { self = .init() }
+    }
+
+    func timedOut(at now: UInt64) -> Bool {
+        guard let deadline else { return false }
+        return now >= deadline
+    }
+}
+
 /// Same-connection migration first requires a selected path and a matching
 /// control reply. A canvas also requires a fresh frame after the Mac's pong.
 /// Mac receive and capture timestamps share a clock. All waits use phone uptime.
