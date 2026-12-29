@@ -15,7 +15,8 @@
   <a href="#your-first-session">First steps</a> ·
   <a href="#design-preview">Design</a> ·
   <a href="#how-mote-connects">Network</a> ·
-  <a href="#self-host-a-relay">Relay</a>
+  <a href="#self-host-a-relay">Relay</a> ·
+  <a href="#license">Apache-2.0</a>
 </p>
 
 ![A phone focuses on the main pane of a Mac note. Checking off the camera on the phone updates the same list on the Mac.](docs/assets/mote.svg)
@@ -227,3 +228,9 @@ rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 </details>
 
 [Wire format](crates/mote-proto/src/frame.rs) · [Transport](crates/mote-core/src/transport.rs) · [Interaction tests](tests) · [Brand assets](design/brand/d1-plus)
+
+## License
+
+Unless otherwise stated, Mote's original code, documentation and artwork in this repository are licensed under the [Apache License, Version 2.0](LICENSE). Third-party materials retain their own licenses. Section 6 covers the limits on trademark use.
+
+[Attribution](NOTICE) · [Using and distributing Mote](docs/licensing.md) · [中文授权说明](docs/licensing.md#中文说明)
